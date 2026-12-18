@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.1.0 — 2026-12-18
+
+- Add a per-job **Ignore sub-folders** option under File Filtering to sync only files
+  directly inside the configured source folder and skip nested directories across local,
+  FTP, and SFTP sources, including incremental listings, download/upload naming,
+  reconciliation, and metadata preview.
+- Add optional per-job **Auto Draft** Camera Raw editing during metadata processing,
+  ported from Aagedal Photo Agent, with **Fast** and **Advanced** (dynamic tone curve)
+  profiles that write non-destructive `crs:` XMP adjustments to JPEGs and RAW sidecars.
+- Add a per-photographer opt-out for automatic draft editing, preserved across Shared
+  Calendar refreshes, and automatically skip images that already have Camera Raw edits.
+- Support Auto Draft settings in metadata preview, local reprocessing, and v3
+  configuration export/import packages.
+
 ## 3.0.0 — 2026-10-26
 
 - Add downloadable Norwegian and multilingual Whisper models in Settings → Voice Memos.
