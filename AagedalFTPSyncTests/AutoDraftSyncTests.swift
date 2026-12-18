@@ -127,6 +127,8 @@ final class AutoDraftSyncTests: XCTestCase {
         let readJPEG = try ImageMetadata.read(from: jpegURL)
         let jpegXMP = try XCTUnwrap(readJPEG.xmp)
         XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "HasSettings"), "True")
+        XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "AlreadyApplied"), "False")
+        XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "CompatibleVersion"), "234881024")
         XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "ProcessVersion"), "15.4")
         XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "WhiteBalance"), "Custom")
         XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "IncrementalTemperature"), "+8")
@@ -134,6 +136,7 @@ final class AutoDraftSyncTests: XCTestCase {
         XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "Exposure2012"), "+0.75")
         XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "Contrast2012"), "+12")
         XCTAssertEqual(jpegXMP.simpleValue(namespace: XMPNamespace.crs, property: "Saturation"), "+6")
+        XCTAssertEqual(try MetadataWriter.assess(jpegChanges, at: jpegURL, relativePath: "TA_001.JPG"), .alreadyApplied)
 
         // 2. RAW XMP sidecar
         let rawURL = root.appendingPathComponent("TA_002.NEF")
@@ -150,16 +153,20 @@ final class AutoDraftSyncTests: XCTestCase {
             usesIncrementalWhiteBalance: false,
             summary: "Auto draft (1 face · 68%, 0–94%)"
         )
-        let writeResult = try MetadataWriter.apply(ResolvedMetadataChanges(autoDraft: rawDraft), to: rawURL, relativePath: "TA_002.NEF")
+        let rawChanges = ResolvedMetadataChanges(autoDraft: rawDraft)
+        let writeResult = try MetadataWriter.apply(rawChanges, to: rawURL, relativePath: "TA_002.NEF")
         guard case .sidecar(let sidecarURL, _, _) = writeResult else {
             return XCTFail("RAW auto draft must write to an XMP sidecar")
         }
         XCTAssertTrue(try MetadataWriter.hasExistingCameraRawDevelopSettings(at: rawURL, relativePath: "TA_002.NEF"))
         let sidecarXMP = try XMPSidecar.read(from: sidecarURL)
         XCTAssertEqual(sidecarXMP.simpleValue(namespace: XMPNamespace.crs, property: "HasSettings"), "True")
+        XCTAssertEqual(sidecarXMP.simpleValue(namespace: XMPNamespace.crs, property: "AlreadyApplied"), "False")
+        XCTAssertEqual(sidecarXMP.simpleValue(namespace: XMPNamespace.crs, property: "CompatibleVersion"), "234881024")
         XCTAssertEqual(sidecarXMP.simpleValue(namespace: XMPNamespace.crs, property: "Temperature"), "5200")
         XCTAssertEqual(sidecarXMP.simpleValue(namespace: XMPNamespace.crs, property: "Tint"), "+4")
         XCTAssertEqual(sidecarXMP.simpleValue(namespace: XMPNamespace.crs, property: "Exposure2012"), "-0.35")
+        XCTAssertEqual(try MetadataWriter.assess(rawChanges, at: rawURL, relativePath: "TA_002.NEF"), .alreadyApplied)
     }
 
     // MARK: - SyncEngine Integration Tests

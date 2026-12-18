@@ -772,6 +772,7 @@ enum MetadataWriter {
         if let whites = s.whites2012 { fields.append(("Whites2012", signedInt(whites))) }
         if let blacks = s.blacks2012 { fields.append(("Blacks2012", signedInt(blacks))) }
         if let saturation = s.saturation { fields.append(("Saturation", signedInt(saturation))) }
+        if let vibrance = s.vibrance { fields.append(("Vibrance", signedInt(vibrance))) }
         return fields
     }
 
@@ -790,6 +791,10 @@ enum MetadataWriter {
             xmp.setValue(.simple(autoDraft.settings.processVersion ?? "15.4"), namespace: XMPNamespace.crs, property: "ProcessVersion")
         }
         xmp.setValue(.simple("True"), namespace: XMPNamespace.crs, property: "HasSettings")
+        // Bridge and Adobe Camera Raw treat a crs block without an explicit AlreadyApplied="False"
+        // as already baked into the image (not edited).
+        xmp.setValue(.simple("False"), namespace: XMPNamespace.crs, property: "AlreadyApplied")
+        xmp.setValue(.simple("234881024"), namespace: XMPNamespace.crs, property: "CompatibleVersion")
         for (property, value) in fields {
             xmp.setValue(.simple(value), namespace: XMPNamespace.crs, property: property)
         }
@@ -808,6 +813,8 @@ enum MetadataWriter {
             return
         }
         let allMatch = xmp.simpleValue(namespace: XMPNamespace.crs, property: "HasSettings") == "True"
+            && xmp.simpleValue(namespace: XMPNamespace.crs, property: "AlreadyApplied") == "False"
+            && xmp.simpleValue(namespace: XMPNamespace.crs, property: "CompatibleVersion") == "234881024"
             && fields.allSatisfy { property, value in
                 xmp.simpleValue(namespace: XMPNamespace.crs, property: property) == value
             }

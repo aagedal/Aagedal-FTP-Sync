@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.1.1 — 2026-12-18
+
+- Stamp `crs:AlreadyApplied="False"` and `crs:CompatibleVersion="234881024"` when writing
+  Auto Draft Camera Raw adjustments so Adobe Bridge and Adobe Camera Raw recognize and
+  badge the edits on both JPEGs and RAW XMP sidecars.
+- Serialize `crs:Vibrance` when present in Auto Draft settings.
+
 ## 3.1.0 — 2026-12-18
 
 - Add a per-job **Ignore sub-folders** option under File Filtering to sync only files
