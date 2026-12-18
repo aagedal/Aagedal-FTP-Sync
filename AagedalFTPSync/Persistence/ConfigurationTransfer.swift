@@ -93,7 +93,7 @@ struct ConfigurationTransfer: Codable, Equatable, Sendable {
             || self.metadataPresets.contains { $0.fields.hasActivatedTemplates }
             || self.photographers.contains { $0.hasActivatedTemplates }
             || self.jobs.contains {
-                $0.metadataGeocoding != nil || $0.metadataFaceRecognition != nil
+                $0.metadataGeocoding != nil || $0.metadataFaceRecognition != nil || $0.metadataAutoDraft != nil
                     || $0.filter.useMetadataProgrammingPhotographers != nil
             } ? 3 : 2
     }
@@ -107,7 +107,7 @@ struct ConfigurationTransfer: Codable, Equatable, Sendable {
 
     var requiresVersion3Contents: Bool {
         hasActivatedTemplates || jobs.contains {
-            $0.metadataGeocoding != nil || $0.metadataFaceRecognition != nil
+            $0.metadataGeocoding != nil || $0.metadataFaceRecognition != nil || $0.metadataAutoDraft != nil
                 || $0.filter.useMetadataProgrammingPhotographers != nil
         }
     }
@@ -390,6 +390,7 @@ enum ConfigurationTransferCodec {
         for job in transfer.jobs {
             try job.metadataGeocoding?.validate()
             try job.validateMetadataFaceRecognitionContext()
+            try job.validateMetadataAutoDraftContext()
         }
         let isConsistent: Bool
         switch transfer.scope {

@@ -1249,8 +1249,9 @@ struct SyncEngine: Sendable {
                         relativePath: file.relativePath, status: .skipped,
                         timestampPolicy: automation?.timestampPolicy ?? .sourceModification, scheduledAt: scheduledAt, assignment: assignment,
                         detail: previousFingerprint == nil
-                            ? "Existing metadata was preserved; a complete processing receipt was bootstrapped from durable source evidence."
-                            : "Existing metadata was preserved; no fields were proposed.",
+                            ? (processing.autoDraftNote.map { "\($0) A complete processing receipt was bootstrapped from durable source evidence." }
+                                ?? "Existing metadata was preserved; a complete processing receipt was bootstrapped from durable source evidence.")
+                            : (processing.autoDraftNote ?? "Existing metadata was preserved; no fields were proposed."),
                         processingEvidence: MetadataProcessingAuditEvidence(result: processing),
                         processingFingerprint: fingerprint,
                         recognitionEvidence: processing.recognitionEvidence))
@@ -1484,7 +1485,7 @@ struct SyncEngine: Sendable {
                 scheduledAt: scheduledAt,
                 assignment: assignment,
                 swiftExifWarnings: writeResult.warnings,
-                detail: processing.resolutionComplete ? nil : "Partial metadata was applied; unresolved fields were preserved.",
+                detail: processing.resolutionComplete ? processing.autoDraftNote : "Partial metadata was applied; unresolved fields were preserved.",
                 processingEvidence: MetadataProcessingAuditEvidence(result: processing),
                 processingFingerprint: processingFingerprint,
                 recognitionEvidence: processing.recognitionEvidence
@@ -3142,16 +3143,11 @@ struct SyncEngine: Sendable {
         automation: MetadataAutomation?,
         knownPhotographers: [PhotographerProfile]
     ) -> PhotographerProfile? {
-        var byID: [UUID: PhotographerProfile] = [:]
-        for profile in knownPhotographers { byID[profile.id] = profile }
-        for profile in automation?.photographers ?? [] { byID[profile.id] = profile }
-        return byID.values.compactMap { photographer -> (PhotographerProfile, Int)? in
-            guard let length = photographer.matchingPrefixLength(relativePath: relativePath) else { return nil }
-            return (photographer, length)
-        }.sorted {
-            if $0.1 != $1.1 { return $0.1 > $1.1 }
-            return $0.0.id.uuidString < $1.0.id.uuidString
-        }.first?.0
+        SyncJob.matchingPhotographer(
+            for: relativePath,
+            automation: automation,
+            knownPhotographers: knownPhotographers
+        )
     }
 
     private func shouldAttemptProcessedMove(

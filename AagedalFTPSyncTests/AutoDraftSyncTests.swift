@@ -261,6 +261,229 @@ final class AutoDraftSyncTests: XCTestCase {
         XCTAssertFalse(try MetadataWriter.hasExistingCameraRawDevelopSettings(at: samDest, relativePath: "SAM_001.JPG"))
     }
 
+    func testAsShotOnlyRawSettingsAreNotDevelopAdjustments() throws {
+        let asShotOnly = AutoDevelopCameraRawSettings(whiteBalance: "As Shot")
+        XCTAssertFalse(asShotOnly.hasDevelopAdjustments)
+        XCTAssertFalse(asShotOnly.isEmpty)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftAsShot-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let jpegURL = root.appendingPathComponent("TA_001.JPG")
+        try writeSolidJPEG(to: jpegURL, r: 120, g: 120, b: 120)
+        let draft = ResolvedAutoDraftChanges(
+            settings: asShotOnly,
+            usesIncrementalWhiteBalance: false,
+            summary: "Auto draft (scene tone, 0–100%)"
+        )
+        let changes = ResolvedMetadataChanges(autoDraft: draft)
+        XCTAssertEqual(try MetadataWriter.assess(changes, at: jpegURL, relativePath: "TA_001.JPG"), .alreadyApplied)
+        _ = try MetadataWriter.apply(changes, to: jpegURL, relativePath: "TA_001.JPG")
+        XCTAssertFalse(try MetadataWriter.hasExistingCameraRawDevelopSettings(at: jpegURL, relativePath: "TA_001.JPG"))
+    }
+
+    func testMetadataWriterPreservesExistingEditsDirectlyAndValidatesMalformedSidecarInAssess() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftDefense-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Direct MetadataWriter.apply/assess must preserve existing Camera Raw edits
+        let jpegURL = root.appendingPathComponent("TA_001.JPG")
+        try writeSolidJPEG(to: jpegURL, r: 40, g: 45, b: 50)
+        var existingMeta = try ImageMetadata.read(from: jpegURL)
+        var existingXMP = existingMeta.xmp ?? XMPData()
+        existingXMP.setValue(.simple("+15"), namespace: XMPNamespace.crs, property: "Clarity2012")
+        existingMeta.xmp = existingXMP
+        _ = try existingMeta.write(to: jpegURL)
+
+        XCTAssertTrue(try MetadataWriter.hasExistingCameraRawDevelopSettings(at: jpegURL, relativePath: "TA_001.JPG"))
+        let proposed = ResolvedMetadataChanges(autoDraft: ResolvedAutoDraftChanges(
+            settings: AutoDevelopCameraRawSettings(exposure2012: 0.75),
+            usesIncrementalWhiteBalance: true,
+            summary: "Auto draft"
+        ))
+        XCTAssertEqual(try MetadataWriter.assess(proposed, at: jpegURL, relativePath: "TA_001.JPG"), .existingMetadataPreserved)
+        _ = try MetadataWriter.apply(proposed, to: jpegURL, relativePath: "TA_001.JPG")
+        let afterXMP = try XCTUnwrap(ImageMetadata.read(from: jpegURL).xmp)
+        XCTAssertNil(afterXMP.simpleValue(namespace: XMPNamespace.crs, property: "Exposure2012"))
+        XCTAssertEqual(afterXMP.simpleValue(namespace: XMPNamespace.crs, property: "Clarity2012"), "+15")
+
+        // 2. Malformed RAW sidecar must be rejected by assess() as well as apply()
+        let rawURL = root.appendingPathComponent("TA_002.NEF")
+        let sidecarURL = root.appendingPathComponent("TA_002.xmp")
+        try Data("stub-raw".utf8).write(to: rawURL)
+        try Data("<not-valid-xml".utf8).write(to: sidecarURL)
+        XCTAssertThrowsError(try MetadataWriter.assess(proposed, at: rawURL, relativePath: "TA_002.NEF"))
+    }
+
+    func testStaleOrIncompleteReprocessMatchesAutoDraftFingerprintWithoutRewriting() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftFingerprint-\(UUID().uuidString)")
+        let sourceDir = root.appendingPathComponent("source")
+        let destDir = root.appendingPathComponent("dest")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try writeDarkGradientJPEG(to: sourceDir.appendingPathComponent("TA_001.JPG"))
+
+        let sourceBookmark = try FolderBookmark.create(for: sourceDir)
+        let destBookmark = try FolderBookmark.create(for: destDir)
+        var job = SyncJob(
+            name: "Auto Draft Receipt",
+            left: Endpoint(kind: .local, localPath: sourceBookmark.resolvedURL.path, bookmark: sourceBookmark.data),
+            right: Endpoint(kind: .local, localPath: destBookmark.resolvedURL.path, bookmark: destBookmark.data),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .photos)
+        )
+        job.metadataAutoDraft = MetadataAutoDraftSettings(mode: .fast, useFaceDetection: true)
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json"))
+        )
+        let first = try await engine.run(job: job, leftPassword: nil, rightPassword: nil)
+        XCTAssertEqual(first.transferred, 1)
+        let latestOutcomes = first.metadataReport.latestOutcomes
+        XCTAssertEqual(latestOutcomes["TA_001.JPG"]?.status, .applied)
+        XCTAssertNotNil(latestOutcomes["TA_001.JPG"]?.processingFingerprint)
+
+        let reprocessed = try await engine.reprocessExistingLocalFiles(
+            job: job,
+            filter: .staleOrIncomplete,
+            latestOutcomes: latestOutcomes
+        )
+        XCTAssertEqual(reprocessed.applied, 0)
+        XCTAssertEqual(reprocessed.skipped, 1)
+        XCTAssertEqual(reprocessed.failed, 0)
+        let entry = try XCTUnwrap(reprocessed.metadataReport.entries.first)
+        XCTAssertEqual(entry.detail, "The latest complete processing receipt is current; the destination was not rewritten.")
+        XCTAssertEqual(entry.processingFingerprint, latestOutcomes["TA_001.JPG"]?.processingFingerprint)
+    }
+
+    func testAutoDraftOnlyPreviewShowsProposedDraftAndHonorsExclusions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftPreview-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try writeDarkGradientJPEG(to: root.appendingPathComponent("TA_001.JPG"))
+        try writeDarkGradientJPEG(to: root.appendingPathComponent("SAM_001.JPG"))
+
+        let taProfile = PhotographerProfile(name: "Truls", filenamePrefix: "TA", creator: "Truls", copyrightNotice: "")
+        var samProfile = PhotographerProfile(name: "Sam", filenamePrefix: "SAM", creator: "Sam", copyrightNotice: "")
+        samProfile.disablesAutoDraft = true
+
+        let bookmark = try FolderBookmark.create(for: root)
+        var job = SyncJob(
+            name: "Auto Draft Preview",
+            left: Endpoint(kind: .ftp, host: "sync.example.org", username: "desk"),
+            right: Endpoint(kind: .local, localPath: bookmark.resolvedURL.path, bookmark: bookmark.data),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .photos)
+        )
+        job.metadataAutoDraft = MetadataAutoDraftSettings(mode: .fast)
+
+        let preview = try await MetadataPreviewService.previewLocalFolder(
+            at: root,
+            savedJob: job,
+            knownPhotographers: [taProfile, samProfile]
+        )
+        XCTAssertEqual(preview.items.count, 2)
+        let taItem = try XCTUnwrap(preview.items.first { $0.relativePath == "TA_001.JPG" })
+        XCTAssertEqual(taItem.status, .willApply)
+        XCTAssertNotNil(taItem.processing?.changes.autoDraft)
+        XCTAssertNotNil(taItem.processing?.autoDraftNote)
+
+        let samItem = try XCTUnwrap(preview.items.first { $0.relativePath == "SAM_001.JPG" })
+        XCTAssertEqual(samItem.status, .noChanges)
+        XCTAssertNil(samItem.processing)
+    }
+
+    func testVersion3PersistenceFailClosedAndConfigurationTransferForAutoDraft() throws {
+        var job = SyncJob(name: "Auto Draft V3")
+        job.metadataAutoDraft = MetadataAutoDraftSettings(mode: .advanced, useFaceDetection: false)
+        XCTAssertTrue(job.requiresVersion3MetadataConfiguration)
+
+        // Legacy storage must reject metadataAutoDraft
+        let legacy = VersionedStoreCodec(format: .legacy, store: .jobs)
+        XCTAssertThrowsError(try legacy.encode([job], encoder: JSONEncoder())) {
+            XCTAssertEqual($0 as? VersionedStoreCodec.HeaderError, .requiresVersion3Storage)
+        }
+
+        // Malformed/null metadataAutoDraft in v3 store must fail closed without backup recovery
+        let version3 = VersionedStoreCodec(format: .version3, store: .jobs)
+        var rawJob = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(job)) as? [String: Any])
+        for invalid in [NSNull(), ["mode": "unknown", "useFaceDetection": true], ["mode": "fast", "useFaceDetection": true, "extraKey": 1]] as [Any] {
+            rawJob["metadataAutoDraft"] = invalid
+            let envelope: [String: Any] = [
+                "format": "AagedalFTPSync.store",
+                "schemaVersion": 3,
+                "store": "jobs",
+                "payload": [rawJob],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: envelope)
+            XCTAssertThrowsError(try version3.decode([SyncJob].self, from: data, decoder: JSONDecoder())) {
+                XCTAssertEqual($0 as? MetadataAutoDraftSettingsError, .invalidSettings)
+                XCTAssertFalse(VersionedStoreCodec.permitsBackupRecovery(after: $0))
+            }
+        }
+
+        // ConfigurationTransfer exports version 3 and round-trips metadataAutoDraft
+        let transfer = ConfigurationTransfer(
+            scope: .jobs,
+            jobs: [job],
+            metadataPresets: [],
+            photographers: []
+        )
+        XCTAssertEqual(transfer.version, 3)
+        XCTAssertTrue(transfer.requiresVersion3Contents)
+        let decoded = try ConfigurationTransferCodec.decode(
+            ConfigurationTransferCodec.encode(transfer, password: nil),
+            password: nil
+        )
+        XCTAssertEqual(decoded.jobs.first?.metadataAutoDraft, job.metadataAutoDraft)
+    }
+
+    func testSharedCalendarStrippedProfilePreservesLibraryDisableAutoDraft() {
+        let id = UUID()
+        var libraryProfile = PhotographerProfile(
+            id: id, name: "Sam", filenamePrefix: "SAM", creator: "Sam", copyrightNotice: ""
+        )
+        libraryProfile.disablesAutoDraft = true
+
+        // Simulate a shared calendar copy where local-only disableAutoDraft was stripped
+        let calendarCopy = PhotographerProfile(
+            id: id, name: "Sam", filenamePrefix: "SAM", creator: "Sam", copyrightNotice: ""
+        )
+        var job = SyncJob(name: "Calendar Job")
+        job.metadataAutomation = MetadataAutomation(photographers: [calendarCopy])
+
+        let matched = job.matchingPhotographer(for: "SAM_001.JPG", knownPhotographers: [libraryProfile])
+        XCTAssertEqual(matched?.id, id)
+        XCTAssertEqual(matched?.disablesAutoDraft, true)
+    }
+
+    func testAnalyzerPropagatesCancellationError() async {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftCancel-\(UUID().uuidString)")
+        let fileURL = root.appendingPathComponent("TA_001.JPG")
+        let task = Task<ResolvedAutoDraftChanges?, Error> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await AutoDevelopImageAnalyzer.shared.analyze(
+                fileURL: fileURL,
+                relativePath: "TA_001.JPG",
+                settings: MetadataAutoDraftSettings()
+            )
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
+
     // MARK: - Helpers
 
     private func writeSolidJPEG(to url: URL, r: UInt8, g: UInt8, b: UInt8) throws {

@@ -936,10 +936,10 @@ struct JobDetailEditor: View {
     }
 
     private var autoDraftKnownPhotographers: [PhotographerProfile] {
-        var byID: [UUID: PhotographerProfile] = [:]
-        for profile in store.photographerLibrary { byID[profile.id] = profile }
-        for profile in currentMetadataAutomation?.photographers ?? [] { byID[profile.id] = profile }
-        return byID.values.sorted {
+        SyncJob.mergedPhotographers(
+            automation: currentMetadataAutomation,
+            knownPhotographers: store.photographerLibrary
+        ).sorted {
             $0.photographerName.localizedStandardCompare($1.photographerName) == .orderedAscending
         }
     }

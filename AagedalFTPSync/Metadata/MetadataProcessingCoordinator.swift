@@ -402,14 +402,16 @@ enum MetadataProcessingCoordinator {
                matchedPhotographer: matchedPhotographer
            ) {
             try Task.checkCancellation()
+            let autoDraftRevisions = ["auto-draft": AutoDevelopImageAnalyzer.dependencyRevision]
             if try MetadataWriter.hasExistingCameraRawDevelopSettings(at: fileURL, relativePath: relativePath) {
                 result.autoDraftNote = "Auto Draft skipped: existing Camera Raw edits preserved."
+                result.autoDraftDependencyRevisions = autoDraftRevisions
             } else {
                 let solved = try await services.analyzeAutoDraft(fileURL, relativePath, autoDraft)
                 result = result.addingAutoDraft(
                     solved,
                     note: solved?.summary ?? "Auto Draft: photo already balanced; no adjustments needed.",
-                    dependencyRevisions: ["auto-draft": AutoDevelopImageAnalyzer.dependencyRevision]
+                    dependencyRevisions: autoDraftRevisions
                 )
             }
         }

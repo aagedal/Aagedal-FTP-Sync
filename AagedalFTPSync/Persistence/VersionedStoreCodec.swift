@@ -51,6 +51,7 @@ struct VersionedStoreCodec: Sendable {
             catch let error as MetadataTemplateRecordError { throw error }
             catch let error as MetadataGeocodingSettingsError { throw error }
             catch let error as MetadataFaceRecognitionSettingsError { throw error }
+            catch let error as MetadataAutoDraftSettingsError { throw error }
             catch {
                 // An earlier malformed sibling must not hide activation or a
                 // persisted job processing zone and recover older configuration.
@@ -100,6 +101,7 @@ struct VersionedStoreCodec: Sendable {
         } catch let error as MetadataTemplateRecordError { throw error }
         catch let error as MetadataGeocodingSettingsError { throw error }
         catch let error as MetadataFaceRecognitionSettingsError { throw error }
+        catch let error as MetadataAutoDraftSettingsError { throw error }
         catch { /* Other supported payload damage retains its existing recovery policy. */ }
     }
 
@@ -107,6 +109,7 @@ struct VersionedStoreCodec: Sendable {
         !(error is HeaderError) && !(error is MetadataTemplateRecordError)
             && !(error is MetadataGeocodingSettingsError)
             && !(error is MetadataFaceRecognitionSettingsError)
+            && !(error is MetadataAutoDraftSettingsError)
     }
 
     /// Match Foundation Codable's key selection, including duplicate JSON keys.
@@ -151,7 +154,7 @@ struct VersionedStoreCodec: Sendable {
             if let object = try? decoder.container(keyedBy: Key.self) {
                 for key in object.allKeys {
                     if key.stringValue == "templateVersions" || key.stringValue == "copyrightTemplateVersion"
-                        || ["metadataGeocoding", "metadataFaceRecognition", "pendingMigrations",
+                        || ["metadataGeocoding", "metadataFaceRecognition", "metadataAutoDraft", "pendingMigrations",
                             "useMetadataProgrammingPhotographers"].contains(key.stringValue)
                         || ["documentSchemaVersion", "minimumClientProtocol", "requiredCapabilities"].contains(key.stringValue) {
                         throw HeaderError.requiresVersion3Storage

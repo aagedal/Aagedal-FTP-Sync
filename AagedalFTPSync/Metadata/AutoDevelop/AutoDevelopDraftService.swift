@@ -341,11 +341,13 @@ struct AutoDevelopDraftService: Sendable {
         existingSettings: AutoDevelopCameraRawSettings?,
         exifOrientation: Int
     ) -> CIImage {
-        var working = sourceImage
+        let working = sourceImage
         _ = existingSettings
         _ = exifOrientation
         let extent = working.extent
-        guard extent.width >= 2, extent.height >= 2 else { return working }
+        guard extent.origin.x.isFinite, extent.origin.y.isFinite,
+              extent.width.isFinite, extent.height.isFinite,
+              extent.width >= 2, extent.height >= 2 else { return working }
         return working.transformed(
             by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y)
         )
@@ -365,7 +367,9 @@ struct AutoDevelopDraftService: Sendable {
         options: AutoDevelopDraftOptions = .all
     ) -> (sample: AutoDevelopAnalysisSample, visionCGImage: CGImage?)? {
         let extent = image.extent
-        guard extent.width >= 2, extent.height >= 2 else { return nil }
+        guard extent.origin.x.isFinite, extent.origin.y.isFinite,
+              extent.width.isFinite, extent.height.isFinite,
+              extent.width >= 2, extent.height >= 2 else { return nil }
 
         // 1. Render compact linear extended-sRGB RGBAf grid (preserves RAW headroom > 1.0).
         let scale = min(Self.maxAnalysisDimension / extent.width, Self.maxAnalysisDimension / extent.height, 1.0)
@@ -771,7 +775,14 @@ struct AutoDevelopDraftService: Sendable {
         let maskH = CVPixelBufferGetHeight(maskBuffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(maskBuffer)
         let pixelFormat = CVPixelBufferGetPixelFormatType(maskBuffer)
-        guard maskW >= 2, maskH >= 2, let baseAddress = CVPixelBufferGetBaseAddress(maskBuffer) else {
+        let isFloat32 = (pixelFormat == kCVPixelFormatType_OneComponent32Float)
+        let isUInt8 = (pixelFormat == kCVPixelFormatType_OneComponent8)
+        let minimumRowBytes = isFloat32 ? maskW * MemoryLayout<Float>.size : maskW
+        guard !CVPixelBufferIsPlanar(maskBuffer),
+              isFloat32 || isUInt8,
+              maskW >= 2, maskH >= 2,
+              bytesPerRow >= minimumRowBytes,
+              let baseAddress = CVPixelBufferGetBaseAddress(maskBuffer) else {
             return ([], [])
         }
 
@@ -780,7 +791,6 @@ struct AutoDevelopDraftService: Sendable {
         fgIndices.reserveCapacity((gridWidth * gridHeight) / 3)
         bgIndices.reserveCapacity((gridWidth * gridHeight) / 2)
 
-        let isFloat32 = (pixelFormat == kCVPixelFormatType_OneComponent32Float)
         for row in 0..<gridHeight {
             let my = min(maskH - 1, max(0, Int((Double(row) + 0.5) * Double(maskH) / Double(gridHeight))))
             let rowPtr = baseAddress.advanced(by: my * bytesPerRow)
@@ -1072,7 +1082,7 @@ struct AutoDevelopDraftService: Sendable {
             }
 
             if outcome.usedFaceExposure,
-               vlmGuidance == nil || vlmGuidance?.skinTone == .none,
+               (vlmGuidance?.skinTone ?? .none) == AutoDevelopVLMGuidance.SkinToneBand.none,
                outcome.melaninWeight >= 0.20 && outcome.melaninWeight <= 0.75,
                let ratio = outcome.faceToSceneRatio,
                ratio < 0.38,
@@ -2266,27 +2276,29 @@ struct AutoDevelopDraftService: Sendable {
         let targetTint = reference.tint
 
         func renderBasis(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> SIMD3<Float> {
-            let ciImage = CIImage(color: CIColor(red: r, green: g, blue: b, colorSpace: colorSpace)!)
-                .cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
-            guard let filter = CIFilter(name: "CITemperatureAndTint") else {
-                return SIMD3<Float>(Float(r), Float(g), Float(b))
+            autoreleasepool {
+                let ciImage = CIImage(color: CIColor(red: r, green: g, blue: b, colorSpace: colorSpace)!)
+                    .cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
+                guard let filter = CIFilter(name: "CITemperatureAndTint") else {
+                    return SIMD3<Float>(Float(r), Float(g), Float(b))
+                }
+                filter.setValue(ciImage, forKey: kCIInputImageKey)
+                filter.setValue(CIVector(x: CGFloat(temperature), y: CGFloat(tint)), forKey: "inputNeutral")
+                filter.setValue(CIVector(x: CGFloat(targetTemp), y: CGFloat(targetTint)), forKey: "inputTargetNeutral")
+                guard let output = filter.outputImage else {
+                    return SIMD3<Float>(Float(r), Float(g), Float(b))
+                }
+                var pixel = [Float](repeating: 0, count: 4)
+                analysisCIContext.render(
+                    output,
+                    toBitmap: &pixel,
+                    rowBytes: 16,
+                    bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                    format: .RGBAf,
+                    colorSpace: colorSpace
+                )
+                return SIMD3<Float>(pixel[0], pixel[1], pixel[2])
             }
-            filter.setValue(ciImage, forKey: kCIInputImageKey)
-            filter.setValue(CIVector(x: CGFloat(temperature), y: CGFloat(tint)), forKey: "inputNeutral")
-            filter.setValue(CIVector(x: CGFloat(targetTemp), y: CGFloat(targetTint)), forKey: "inputTargetNeutral")
-            guard let output = filter.outputImage else {
-                return SIMD3<Float>(Float(r), Float(g), Float(b))
-            }
-            var pixel = [Float](repeating: 0, count: 4)
-            analysisCIContext.render(
-                output,
-                toBitmap: &pixel,
-                rowBytes: 16,
-                bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
-                format: .RGBAf,
-                colorSpace: colorSpace
-            )
-            return SIMD3<Float>(pixel[0], pixel[1], pixel[2])
         }
 
         return simd_float3x3(

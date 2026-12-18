@@ -1,11 +1,14 @@
 import Foundation
 
 enum MetadataAutoDraftSettingsError: LocalizedError, Equatable {
+    case invalidSettings
     case requiresOneWayJob
     case requiresLocalDestination
 
     var errorDescription: String? {
         switch self {
+        case .invalidSettings:
+            "The saved automatic draft-editing settings are malformed or unsupported. Choose supported settings in version 3."
         case .requiresOneWayJob:
             "Automatic draft editing is only available for one-way jobs."
         case .requiresLocalDestination:
@@ -55,16 +58,36 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
         Array(Set(ids)).sorted { $0.uuidString < $1.uuidString }
     }
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case mode, useFaceDetection, excludedPhotographerIDs
     }
 
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        mode = try container.decodeIfPresent(AutoDevelopDraftMode.self, forKey: .mode) ?? .fast
-        useFaceDetection = try container.decodeIfPresent(Bool.self, forKey: .useFaceDetection) ?? true
-        let decodedIDs = try container.decodeIfPresent([UUID].self, forKey: .excludedPhotographerIDs) ?? []
-        excludedPhotographerIDs = Self.normalizedIDs(decodedIDs)
+        do {
+            let keys = try decoder.container(keyedBy: Key.self)
+            let allowed = Set(CodingKeys.allCases.map(\.rawValue))
+            guard Set(keys.allKeys.map(\.stringValue)).isSubset(of: allowed) else {
+                throw MetadataAutoDraftSettingsError.invalidSettings
+            }
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            mode = try container.decode(AutoDevelopDraftMode.self, forKey: .mode)
+            useFaceDetection = try container.decode(Bool.self, forKey: .useFaceDetection)
+            if container.contains(.excludedPhotographerIDs) {
+                let decodedIDs = try container.decode([UUID].self, forKey: .excludedPhotographerIDs)
+                excludedPhotographerIDs = Self.normalizedIDs(decodedIDs)
+            } else {
+                excludedPhotographerIDs = []
+            }
+        } catch {
+            throw MetadataAutoDraftSettingsError.invalidSettings
+        }
     }
 
     func encode(to encoder: Encoder) throws {

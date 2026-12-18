@@ -262,7 +262,8 @@ actor SourceSignatureRepository {
             : """
                   AND (instr(relative_path, '/') = 0
                        OR (instr(relative_path, '/.voice-memo-') > 1
-                           AND instr(substr(relative_path, 1, instr(relative_path, '/.voice-memo-') - 1), '/') = 0))
+                           AND instr(substr(relative_path, 1, instr(relative_path, '/.voice-memo-') - 1), '/') = 0
+                           AND instr(substr(relative_path, instr(relative_path, '/.voice-memo-') + 13), '/') = 0))
               """
         try inTransaction(database, operation: "reconcile") {
             try replaceTemporaryPaths(

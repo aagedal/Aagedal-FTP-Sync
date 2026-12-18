@@ -25,7 +25,11 @@ struct AutoDevelopCameraRawSettings: Codable, Hashable, Sendable {
     var sourceHasHDRHeadroom: Bool?
 
     var hasDevelopAdjustments: Bool {
-        whiteBalance != nil
+        let hasNonAsShotWhiteBalance = whiteBalance.map {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && trimmed.lowercased() != "as shot"
+        } ?? false
+        return hasNonAsShotWhiteBalance
             || temperature != nil
             || tint != nil
             || incrementalTemperature != nil
@@ -43,6 +47,7 @@ struct AutoDevelopCameraRawSettings: Codable, Hashable, Sendable {
     var isEmpty: Bool {
         version == nil
             && processVersion == nil
+            && whiteBalance == nil
             && !hasDevelopAdjustments
             && hasSettings == nil
             && hdrEditMode == nil

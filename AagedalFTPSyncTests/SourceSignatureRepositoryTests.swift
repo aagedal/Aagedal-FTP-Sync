@@ -301,9 +301,10 @@ final class SourceSignatureRepositoryTests: XCTestCase {
             image: nestedFile,
             memo: SyncFile(relativePath: "sub/nested.wav", size: 60, modifiedAt: baseDate)
         )
+        let nestedLookalike = SyncFile(relativePath: "dir/.voice-memo-folder/file.jpg", size: 150, modifiedAt: baseDate)
 
         try await repository.record(
-            [keptRoot, staleRoot, staleRootMemo, nestedFile, nestedMemo],
+            [keptRoot, staleRoot, staleRootMemo, nestedFile, nestedMemo, nestedLookalike],
             jobID: jobID,
             sourceEndpoint: endpoint
         )
@@ -318,7 +319,7 @@ final class SourceSignatureRepositoryTests: XCTestCase {
         )
 
         let remaining = try await repository.signatures(jobID: jobID, sourceEndpoint: endpoint)
-        XCTAssertEqual(Set(remaining.keys), [keptRoot.relativePath, nestedFile.relativePath, nestedMemo.relativePath])
+        XCTAssertEqual(Set(remaining.keys), [keptRoot.relativePath, nestedFile.relativePath, nestedMemo.relativePath, nestedLookalike.relativePath])
     }
 
     func testPrunesOnlySupersededSourceEndpointIdentities() async throws {

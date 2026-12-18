@@ -349,7 +349,7 @@ enum MetadataWriter {
         try validateFaceNames(changes.faceNames)
         if usesXMPSidecar(for: relativePath) {
             let sidecarURL = fileURL.deletingPathExtension().appendingPathExtension("xmp")
-            if changes.places != nil || !(changes.faceNames?.names.isEmpty ?? true) {
+            if changes.places != nil || !(changes.faceNames?.names.isEmpty ?? true) || changes.autoDraft != nil {
                 let xmp = try readExistingGeocodingSidecar(at: fileURL) ?? rawPolicyMetadata(at: fileURL).xmp
                 return assessment(for: changes, xmp: xmp)
             }
@@ -726,10 +726,13 @@ enum MetadataWriter {
             return value?.isEmpty == false ? value : nil
         }
         if crsValue("HasSettings")?.lowercased() == "true" { return true }
+        if crsValue("ConvertToGrayscale")?.lowercased() == "true" { return true }
         if let wb = crsValue("WhiteBalance"), wb.lowercased() != "as shot" { return true }
         if let exp = crsValue("Exposure2012").flatMap(Double.init), abs(exp) >= 0.001 { return true }
+        if let exp = crsValue("Exposure").flatMap(Double.init), abs(exp) >= 0.001 { return true }
         let signedIntProperties = [
             "Contrast2012", "Highlights2012", "Shadows2012", "Whites2012", "Blacks2012",
+            "Clarity2012", "Texture", "Dehaze",
             "Saturation", "Vibrance", "IncrementalTemperature", "IncrementalTint",
         ]
         for property in signedIntProperties {
@@ -742,11 +745,14 @@ enum MetadataWriter {
     }
 
     private static func autoDraftCRSFields(for autoDraft: ResolvedAutoDraftChanges) -> [(property: String, value: String)] {
+        guard autoDraft.settings.hasDevelopAdjustments else { return [] }
+        let posix = Locale(identifier: "en_US_POSIX")
         func signedInt(_ value: Int) -> String { value > 0 ? "+\(value)" : "\(value)" }
         func signedDouble(_ value: Double) -> String {
-            let formatted = String(format: "%.2f", abs(value))
-            if value > 0 { return "+\(formatted)" }
-            if value < 0 { return "-\(formatted)" }
+            let rounded = (value * 100).rounded() / 100
+            let formatted = String(format: "%.2f", locale: posix, abs(rounded))
+            if rounded > 0 { return "+\(formatted)" }
+            if rounded < 0 { return "-\(formatted)" }
             return formatted
         }
         let s = autoDraft.settings
@@ -773,10 +779,14 @@ enum MetadataWriter {
         guard let autoDraft else { return }
         let fields = autoDraftCRSFields(for: autoDraft)
         guard !fields.isEmpty else { return }
+        // Defense in depth: never overwrite existing Camera Raw edits even if called directly.
+        guard !hasCameraRawDevelopSettings(in: xmp) else { return }
         if xmp.simpleValue(namespace: XMPNamespace.crs, property: "Version") == nil {
             xmp.setValue(.simple(autoDraft.settings.version ?? "15.4"), namespace: XMPNamespace.crs, property: "Version")
         }
-        if xmp.simpleValue(namespace: XMPNamespace.crs, property: "ProcessVersion") == nil {
+        let existingPV = xmp.simpleValue(namespace: XMPNamespace.crs, property: "ProcessVersion")
+            .flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if existingPV == nil || existingPV! < 6.7 {
             xmp.setValue(.simple(autoDraft.settings.processVersion ?? "15.4"), namespace: XMPNamespace.crs, property: "ProcessVersion")
         }
         xmp.setValue(.simple("True"), namespace: XMPNamespace.crs, property: "HasSettings")
@@ -801,7 +811,13 @@ enum MetadataWriter {
             && fields.allSatisfy { property, value in
                 xmp.simpleValue(namespace: XMPNamespace.crs, property: property) == value
             }
-        assessments.append(allMatch ? .matches : .willChange)
+        if allMatch {
+            assessments.append(.matches)
+        } else if hasCameraRawDevelopSettings(in: xmp) {
+            assessments.append(.preserved)
+        } else {
+            assessments.append(.willChange)
+        }
     }
 
     private static func assessKeywords(
