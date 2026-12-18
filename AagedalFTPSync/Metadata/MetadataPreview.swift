@@ -278,6 +278,7 @@ enum MetadataPreviewService {
         at folderURL: URL,
         savedJob job: SyncJob,
         faceRecognitionContext: MetadataFaceRecognitionContext? = nil,
+        knownPhotographers: [PhotographerProfile] = [],
         service: MetadataGeocodingService? = nil,
         arrivalDate: Date = Date()
     ) async throws -> MetadataPreviewResult {
@@ -290,7 +291,10 @@ enum MetadataPreviewService {
         return try await previewLocalFolder(
             at: folderURL, automation: job.metadataAutomation, geocoding: job.metadataGeocoding,
             service: service, faceRecognition: job.metadataFaceRecognition,
-            faceRecognitionContext: faceRecognitionContext, filter: job.fileFilterForProgrammedHistory(),
+            faceRecognitionContext: faceRecognitionContext,
+            autoDraft: job.metadataAutoDraft,
+            knownPhotographers: knownPhotographers,
+            filter: job.fileFilterForProgrammedHistory(),
             arrivalDate: arrivalDate, processingTimeZone: try job.validatedMetadataProcessingTimeZone
         )
     }
@@ -303,13 +307,15 @@ enum MetadataPreviewService {
         services: MetadataProcessingServices = .shared,
         faceRecognition: MetadataFaceRecognitionSettings? = nil,
         faceRecognitionContext: MetadataFaceRecognitionContext? = nil,
+        autoDraft: MetadataAutoDraftSettings? = nil,
+        knownPhotographers: [PhotographerProfile] = [],
         filter: FileFilter = FileFilter(), arrivalDate: Date = Date(), processingTimeZone: TimeZone? = nil
     ) async throws -> MetadataPreviewResult {
         try Task.checkCancellation()
         if faceRecognition != nil, faceRecognitionContext == nil {
             throw AppError.invalidConfiguration(SyncJob.unavailableFaceRecognitionRuntimeMessage)
         }
-        guard geocoding?.isEnabled == true || faceRecognition != nil else {
+        guard geocoding?.isEnabled == true || faceRecognition != nil || autoDraft != nil else {
             guard let automation, automation.isEnabled else { return .init(items: []) }
             return try previewLocalFolder(at: folderURL, automation: automation, filter: filter,
                 arrivalDate: arrivalDate, processingTimeZone: processingTimeZone)
@@ -360,14 +366,25 @@ enum MetadataPreviewService {
                 to: path,
                 settings: faceRecognition
             ) ? faceRecognition : nil
+            let matchedAutoDraftPhotographer = SyncJob.matchingPhotographer(
+                for: path,
+                automation: automation,
+                knownPhotographers: knownPhotographers
+            )
+            let perFileAutoDraft = MetadataProcessingServices.autoDraftApplies(
+                to: path,
+                settings: autoDraft,
+                matchedPhotographer: matchedAutoDraftPhotographer
+            ) ? autoDraft : nil
             let photographer = enabled.flatMap { matchingPhotographer(for: path, in: $0.photographers) }
+                ?? matchedAutoDraftPhotographer
             let scheduled = enabled.flatMap { MetadataWriter.schedulingDate(for: $0.timestampPolicy,
                 sourceModifiedAt: modified, localArrivalAt: arrivalDate, fileURL: canonical) }
             let assignment = scheduled.flatMap { enabled?.assignment(for: path, scheduledAt: $0) }
             var item = MetadataPreviewItem(relativePath: path, sourceModifiedAt: modified, scheduledAt: scheduled,
                 status: .noChanges, photographerID: photographer?.id, photographerName: photographer?.photographerName,
                 clipID: assignment?.clip.id, clipName: assignment?.clip.name)
-            if assignment == nil && perFileGeocoding == nil && perFileFaceRecognition == nil {
+            if assignment == nil && perFileGeocoding == nil && perFileFaceRecognition == nil && perFileAutoDraft == nil {
                 let status: MetadataPreviewStatus = enabled == nil ? .noChanges :
                     (photographer == nil ? .noMatchingPhotographer : (scheduled == nil ? .captureTimeUnavailable : .noScheduledClip))
                 items.append(.init(relativePath: path, sourceModifiedAt: modified, scheduledAt: scheduled,
@@ -391,6 +408,8 @@ enum MetadataPreviewService {
                     geocoding: perFileGeocoding, service: service, services: services,
                     faceRecognition: perFileFaceRecognition,
                     faceRecognitionContext: faceRecognitionContext,
+                    autoDraft: perFileAutoDraft,
+                    matchedPhotographer: matchedAutoDraftPhotographer,
                     fileURL: canonical, relativePath: path,
                     processingDate: arrivalDate, processingTimeZone: effectiveProcessingTimeZone)
                 processing = resolved

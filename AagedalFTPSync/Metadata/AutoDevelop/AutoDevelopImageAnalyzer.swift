@@ -56,38 +56,42 @@ actor AutoDevelopImageAnalyzer {
         settings: MetadataAutoDraftSettings
     ) async throws -> ResolvedAutoDraftChanges? {
         try Task.checkCancellation()
-        guard let loaded = try Self.loadSource(fileURL: fileURL, relativePath: relativePath) else {
-            throw AppError.invalidConfiguration("Could not decode image for automatic draft editing.")
-        }
-        try Task.checkCancellation()
+        return try autoreleasepool {
+            let loaded = try Self.loadSource(fileURL: fileURL, relativePath: relativePath)
+            try Task.checkCancellation()
+            guard let loaded else {
+                throw AppError.invalidConfiguration("Could not decode image for automatic draft editing.")
+            }
 
-        let options = AutoDevelopDraftOptions(
-            adjustWhiteBalance: true,
-            adjustTone: true,
-            adjustColor: true,
-            useFaceDetection: settings.useFaceDetection,
-            mode: settings.mode
-        )
-        guard let result = draftService.generateDraft(
-            for: loaded.image,
-            context: loaded.context,
-            existingSettings: nil,
-            options: options
-        ) else {
-            throw AppError.invalidConfiguration("Could not compute automatic draft adjustments for this image.")
-        }
-        try Task.checkCancellation()
+            let options = AutoDevelopDraftOptions(
+                adjustWhiteBalance: true,
+                adjustTone: true,
+                adjustColor: true,
+                useFaceDetection: settings.useFaceDetection,
+                mode: settings.mode
+            )
+            let result = draftService.generateDraft(
+                for: loaded.image,
+                context: loaded.context,
+                existingSettings: nil,
+                options: options
+            )
+            try Task.checkCancellation()
+            guard let result else {
+                throw AppError.invalidConfiguration("Could not compute automatic draft adjustments for this image.")
+            }
 
-        guard result.settings.hasDevelopAdjustments else {
-            return nil
-        }
+            guard result.settings.hasDevelopAdjustments else {
+                return nil
+            }
 
-        return ResolvedAutoDraftChanges(
-            settings: result.settings,
-            usesIncrementalWhiteBalance: loaded.context.usesIncrementalWhiteBalance,
-            summary: result.diagnostics.summaryNotice,
-            reviewReasons: result.diagnostics.reviewReasons
-        )
+            return ResolvedAutoDraftChanges(
+                settings: result.settings,
+                usesIncrementalWhiteBalance: loaded.context.usesIncrementalWhiteBalance,
+                summary: result.diagnostics.summaryNotice,
+                reviewReasons: result.diagnostics.reviewReasons
+            )
+        }
     }
 
     // MARK: - Bounded Source Decoding
@@ -98,9 +102,10 @@ actor AutoDevelopImageAnalyzer {
     }
 
     private static func loadSource(fileURL: URL, relativePath: String) throws -> LoadedSource? {
+        try Task.checkCancellation()
         let orientation = fileEXIFOrientation(at: fileURL)
         if MetadataWriter.usesXMPSidecar(for: relativePath) {
-            guard let raw = decodeRAW(
+            guard let raw = try decodeRAW(
                 from: fileURL,
                 maxPixelSize: analysisMaxPixelSize,
                 orientation: orientation
@@ -134,7 +139,8 @@ actor AutoDevelopImageAnalyzer {
         from url: URL,
         maxPixelSize: CGFloat,
         orientation: Int
-    ) -> (image: CIImage, neutralTemperature: Float, neutralTint: Float)? {
+    ) throws -> (image: CIImage, neutralTemperature: Float, neutralTint: Float)? {
+        try Task.checkCancellation()
         guard let filter = CIRAWFilter(imageURL: url) else { return nil }
         filter.isDraftModeEnabled = false
         filter.extendedDynamicRangeAmount = 2.0
@@ -155,14 +161,15 @@ actor AutoDevelopImageAnalyzer {
             : orderedRawValues.compactMap { raw in supported.first(where: { $0.rawValue == raw }) }
 
         for candidate in candidates {
-            guard !Task.isCancelled else { return nil }
+            try Task.checkCancellation()
             if let candidate {
                 filter.decoderVersion = candidate
             }
             let temperature = filter.neutralTemperature
             let tint = filter.neutralTint
             guard temperature.isFinite, temperature > 0, tint.isFinite,
-                  var output = filter.outputImage, !Task.isCancelled else { continue }
+                  var output = filter.outputImage else { continue }
+            try Task.checkCancellation()
             let extent = output.extent
             guard extent.width.isFinite, extent.height.isFinite, extent.width > 0, extent.height > 0,
                   extent.width < Double(Int.max), extent.height < Double(Int.max),

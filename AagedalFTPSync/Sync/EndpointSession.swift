@@ -390,6 +390,21 @@ extension EndpointSession {
         if includeSubdirectories {
             return try await listFilesIncrementally(onCompletedDirectory: onCompletedDirectory)
         }
+        if !supportsCompletedDirectoryListings {
+            let files = try await listFiles(includeSubdirectories: false)
+            try await onCompletedDirectory(CompletedDirectoryListing(
+                relativeDirectory: "",
+                entries: files.values.map {
+                    RemoteTreeEntry(
+                        relativePath: $0.relativePath,
+                        file: $0,
+                        hasAuthoritativeTimestamp: true
+                    )
+                },
+                validatedAncestors: []
+            ))
+            return files
+        }
         let files = try await listFilesIncrementally { listing in
             guard listing.relativeDirectory.isEmpty else { return }
             let filtered = CompletedDirectoryListing(

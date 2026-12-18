@@ -383,7 +383,7 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
     var metadataAutoDraft: MetadataAutoDraftSettings? = nil
 
     var requiresVersion3MetadataConfiguration: Bool {
-        metadataGeocoding != nil || metadataFaceRecognition != nil
+        metadataGeocoding != nil || metadataFaceRecognition != nil || metadataAutoDraft != nil
             || metadataAutomation?.hasActivatedTemplates == true
     }
 
@@ -418,20 +418,37 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
         }
     }
 
-    /// Resolves the longest-prefix matching photographer across job-local metadata
-    /// programming profiles and the shared photographer library (job profile wins by ID).
-    func matchingPhotographer(
-        for relativePath: String,
-        knownPhotographers: [PhotographerProfile] = []
-    ) -> PhotographerProfile? {
+    /// Merges job-local metadata programming profiles and the shared photographer library by ID.
+    /// Job-local fields win on conflict, while preserving a library profile's local-only
+    /// `disablesAutoDraft` opt-out so a received shared calendar never silently re-enables auto draft.
+    static func mergedPhotographers(
+        automation: MetadataAutomation?,
+        knownPhotographers: [PhotographerProfile]
+    ) -> [PhotographerProfile] {
         var byID: [UUID: PhotographerProfile] = [:]
         for profile in knownPhotographers {
             byID[profile.id] = profile
         }
-        for profile in metadataAutomation?.photographers ?? [] {
+        for var profile in automation?.photographers ?? [] {
+            if let libraryProfile = byID[profile.id], libraryProfile.disablesAutoDraft {
+                profile.disablesAutoDraft = true
+            }
             byID[profile.id] = profile
         }
-        let candidates = byID.values.compactMap { photographer -> (PhotographerProfile, Int)? in
+        return Array(byID.values)
+    }
+
+    /// Resolves the longest-prefix matching photographer across job-local metadata
+    /// programming profiles and the shared photographer library.
+    static func matchingPhotographer(
+        for relativePath: String,
+        automation: MetadataAutomation?,
+        knownPhotographers: [PhotographerProfile] = []
+    ) -> PhotographerProfile? {
+        let candidates = mergedPhotographers(
+            automation: automation,
+            knownPhotographers: knownPhotographers
+        ).compactMap { photographer -> (PhotographerProfile, Int)? in
             guard let length = photographer.matchingPrefixLength(relativePath: relativePath) else { return nil }
             return (photographer, length)
         }
@@ -439,6 +456,19 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
             if $0.1 != $1.1 { return $0.1 > $1.1 }
             return $0.0.id.uuidString < $1.0.id.uuidString
         }.first?.0
+    }
+
+    /// Resolves the longest-prefix matching photographer across job-local metadata
+    /// programming profiles and the shared photographer library.
+    func matchingPhotographer(
+        for relativePath: String,
+        knownPhotographers: [PhotographerProfile] = []
+    ) -> PhotographerProfile? {
+        Self.matchingPhotographer(
+            for: relativePath,
+            automation: metadataAutomation,
+            knownPhotographers: knownPhotographers
+        )
     }
 
     var validatedMetadataProcessingTimeZone: TimeZone? {
@@ -720,6 +750,16 @@ extension SyncJob {
                 throw MetadataFaceRecognitionSettingsError.invalidSettings
             }
         }
+        if container.contains(.metadataAutoDraft) {
+            do {
+                metadataAutoDraft = try container.decode(
+                    MetadataAutoDraftSettings.self,
+                    forKey: .metadataAutoDraft
+                )
+            } catch {
+                throw MetadataAutoDraftSettingsError.invalidSettings
+            }
+        }
         if container.contains(.metadataProcessingTimeZoneIdentifier) {
             do {
                 metadataProcessingTimeZoneIdentifier = try container.decode(String.self, forKey: .metadataProcessingTimeZoneIdentifier)
@@ -748,7 +788,6 @@ extension SyncJob {
         processedFilesLocation = try container.decodeIfPresent(ProcessedFilesLocation.self, forKey: .processedFilesLocation)
         sortProcessedFilesByPhotographer = try container.decodeIfPresent(Bool.self, forKey: .sortProcessedFilesByPhotographer)
         metadataAutomation = try container.decodeIfPresent(MetadataAutomation.self, forKey: .metadataAutomation)
-        metadataAutoDraft = try container.decodeIfPresent(MetadataAutoDraftSettings.self, forKey: .metadataAutoDraft)
         try validateMetadataGeocodingContext()
         try validateMetadataFaceRecognitionContext()
         try validateMetadataAutoDraftContext()

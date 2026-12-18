@@ -357,6 +357,7 @@ struct SavedMetadataProcessingActionsView: View {
         previewRequestID = requestID
         errorMessage = nil
         let faceRecognitionContext = store.faceRecognitionContext
+        let knownPhotographers = store.photographerLibrary
         previewTask = Task {
             do {
                 let work = Task.detached(priority: .userInitiated) {
@@ -365,7 +366,8 @@ struct SavedMetadataProcessingActionsView: View {
                     let folder = try MetadataPreviewService.localFolderURL(selectedRoot: access.url,
                         usesManagedFolderStructure: job.usesManagedFolderStructure)
                     let result = try await MetadataPreviewService.previewLocalFolder(
-                        at: folder, savedJob: job, faceRecognitionContext: faceRecognitionContext)
+                        at: folder, savedJob: job, faceRecognitionContext: faceRecognitionContext,
+                        knownPhotographers: knownPhotographers)
                     return PreviewPresentation(folderName: folder.lastPathComponent,
                         timestampPolicy: job.metadataAutomation?.timestampPolicy ?? .sourceModification, result: result)
                 }

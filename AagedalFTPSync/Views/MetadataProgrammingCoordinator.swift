@@ -140,7 +140,7 @@ final class MetadataProgrammingCoordinator: ObservableObject {
     }
 
     func canReprocessMetadata(for job: SyncJob, faceRecognitionRuntimeAvailable: Bool) -> Bool {
-        (draft.isEnabled || job.metadataGeocoding?.isEnabled == true || job.metadataFaceRecognition != nil)
+        (draft.isEnabled || job.metadataGeocoding?.isEnabled == true || job.metadataFaceRecognition != nil || job.metadataAutoDraft != nil)
             && draft.validationMessage == nil
             && canEnableMetadata(for: job)
             && job.metadataFaceRecognitionRuntimeBlocker(runtimeAvailable: faceRecognitionRuntimeAvailable) == nil
@@ -1373,6 +1373,7 @@ private func performMetadataPreview(
             geocoding: job.metadataGeocoding,
             faceRecognition: job.metadataFaceRecognition,
             faceRecognitionContext: faceRecognitionContext,
+            autoDraft: job.metadataAutoDraft,
             filter: filter,
             processingTimeZone: try job.validatedMetadataProcessingTimeZone
         )
