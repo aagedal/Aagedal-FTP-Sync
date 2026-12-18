@@ -402,6 +402,84 @@ struct JobDetailEditor: View {
                 .accessibilityIdentifier("open-people-library-settings")
             }
 
+            Section("Auto draft editing") {
+                Toggle("Auto-draft incoming photos", isOn: autoDraftEnabledBinding)
+                    .disabled(draft.metadataAutoDraft == nil && !hasLocalOneWayTarget)
+                    .accessibilityIdentifier("auto-draft-enabled")
+
+                if let autoDraft = draft.metadataAutoDraft {
+                    Picker("Mode", selection: autoDraftModeBinding) {
+                        ForEach(AutoDevelopDraftMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("auto-draft-mode")
+
+                    Text(autoDraft.mode == .fast
+                        ? "Fast mode runs a sub-second algorithmic solver for white balance, exposure, tone, and saturation."
+                        : "Advanced mode adds Apple Vision foreground/background subject segmentation and scene classification for better white balance and exposure balance.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Toggle("Face-aware exposure", isOn: autoDraftFaceDetectionBinding)
+                        .accessibilityIdentifier("auto-draft-face-detection")
+
+                    Text("Writes non-destructive Camera Raw (XMP) draft edits that open directly in Bridge, Camera Raw, Lightroom, and Photo Agent. Existing Camera Raw edits are always preserved.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    let photographers = autoDraftKnownPhotographers
+                    if !photographers.isEmpty {
+                        let enabledCount = photographers.filter { !autoDraft.isExcluded(photographer: $0) }.count
+                        DisclosureGroup("Photographers (\(enabledCount) of \(photographers.count) enabled)") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(photographers) { photographer in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(photographer.photographerName)
+                                            if !photographer.formattedFilenamePrefixes.isEmpty {
+                                                Text(photographer.formattedFilenamePrefixes)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        if photographer.disablesAutoDraft {
+                                            Text("Disabled in profile")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            Toggle(
+                                                "Enable auto draft for \(photographer.photographerName)",
+                                                isOn: autoDraftPhotographerBinding(for: photographer.id)
+                                            )
+                                            .labelsHidden()
+                                            .toggleStyle(.switch)
+                                            .controlSize(.small)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .accessibilityIdentifier("auto-draft-photographers")
+                    } else {
+                        Text("Add photographers in Settings → Photographers or Metadata Programming to turn off auto draft per photographer.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !hasLocalOneWayTarget {
+                    Text("Automatic draft editing is available for one-way jobs whose destination is a local folder.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("When enabled, automatically writes first-draft Camera Raw white balance, exposure, tone, and saturation settings for incoming unedited photos.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("After metadata") {
                 Toggle(
                     "Move successfully tagged source files to a processed folder",
@@ -503,6 +581,13 @@ struct JobDetailEditor: View {
                     set: { session.draft.filter.ignoresAFTPSyncUploads = $0 }
                 ))
                 Text("Skips files ending in _aftpsync before the extension, including uploads from other app users. Off by default.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Ignore sub-folders", isOn: Binding(
+                    get: { session.draft.filter.ignoresSubfolders },
+                    set: { session.draft.filter.ignoresSubfolders = $0 }
+                ))
+                .accessibilityIdentifier("ignore-subfolders-toggle")
+                Text("Only sync files directly inside the selected folder and skip all sub-folders. Also applies to local cleanup and metadata reprocessing. Off by default.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Include hidden files", isOn: $session.draft.filter.includeHiddenFiles)
                 Picker("File age", selection: recentHoursBinding) {
@@ -811,6 +896,60 @@ struct JobDetailEditor: View {
             set: { enabled in
                 guard draft.metadataFaceRecognition != nil else { return }
                 draft.metadataFaceRecognition?.appendToKeywords = enabled
+            }
+        )
+    }
+
+    private var autoDraftEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { draft.metadataAutoDraft != nil },
+            set: { enabled in
+                if enabled {
+                    if draft.metadataAutoDraft == nil {
+                        draft.metadataAutoDraft = MetadataAutoDraftSettings()
+                    }
+                } else {
+                    draft.metadataAutoDraft = nil
+                }
+            }
+        )
+    }
+
+    private var autoDraftModeBinding: Binding<AutoDevelopDraftMode> {
+        Binding(
+            get: { draft.metadataAutoDraft?.mode ?? .fast },
+            set: { mode in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.mode = mode
+            }
+        )
+    }
+
+    private var autoDraftFaceDetectionBinding: Binding<Bool> {
+        Binding(
+            get: { draft.metadataAutoDraft?.useFaceDetection ?? true },
+            set: { enabled in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.useFaceDetection = enabled
+            }
+        )
+    }
+
+    private var autoDraftKnownPhotographers: [PhotographerProfile] {
+        var byID: [UUID: PhotographerProfile] = [:]
+        for profile in store.photographerLibrary { byID[profile.id] = profile }
+        for profile in currentMetadataAutomation?.photographers ?? [] { byID[profile.id] = profile }
+        return byID.values.sorted {
+            $0.photographerName.localizedStandardCompare($1.photographerName) == .orderedAscending
+        }
+    }
+
+    private func autoDraftPhotographerBinding(for photographerID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { !(draft.metadataAutoDraft?.isExcludedInJob(photographerID: photographerID) ?? false) },
+            set: { enabled in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.setExcludedInJob(!enabled, photographerID: photographerID)
             }
         )
     }

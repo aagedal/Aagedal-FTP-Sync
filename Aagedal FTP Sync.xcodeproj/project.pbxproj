@@ -105,6 +105,7 @@
 		69BD4C815EF96D98504A78EF /* MetadataCalendarActivationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C80FA23E6C80A52EE89914F /* MetadataCalendarActivationTests.swift */; };
 		6A0F800E011D18FD1FD342ED /* editor-photo-agent.json.base64 in Resources */ = {isa = PBXBuildFile; fileRef = 2E644FA2F409DD867793517D /* editor-photo-agent.json.base64 */; };
 		6B8EDAE19CD9209E8FB554F4 /* MetadataTemplates in Frameworks */ = {isa = PBXBuildFile; productRef = D8E8490E5AACA42741ED0BC8 /* MetadataTemplates */; };
+		6E6BE56F86AB274E5A8F3153 /* AutoDevelopImageAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB3E8D7B48DCDC8A51E265C9 /* AutoDevelopImageAnalyzer.swift */; };
 		705316C80A69B426649FB68E /* JobEditingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04FC16304FAD1EE7D8FE7C2E /* JobEditingSession.swift */; };
 		719804F8CDC203F9872E414B /* MetadataProgrammingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 821EDDD4C943D4CCD4CB022D /* MetadataProgrammingView.swift */; };
 		71AE683049DF2894A8AE0ACE /* AppError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C0B9F766C78243FC5FFFB07 /* AppError.swift */; };
@@ -121,6 +122,7 @@
 		75F02ABAC5DD55224E3599EE /* MetadataGeofenceEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2CFFB2EA6CF5BB0C405B6BE /* MetadataGeofenceEditorView.swift */; };
 		77A60B87F9FA6F83FE798BBD /* GeneralSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D67227B77E94324A31FDF8B /* GeneralSettingsView.swift */; };
 		7819F965114F64BB35CC8C79 /* Version3StorageLeaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EABDD898689101C7370A59D /* Version3StorageLeaseTests.swift */; };
+		784B1679C8B83FE83459DCCE /* MetadataAutoDraftSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = C950567CF6D0E86E8135F24E /* MetadataAutoDraftSettings.swift */; };
 		78E76550FCE1E41E8F93D38E /* BundledAuraFaceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 885A5CB89858194103A3AA97 /* BundledAuraFaceModel.swift */; };
 		78FA1B86AA36E6601A1CD68E /* MetadataAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07B39CBB757E875BE7C71E39 /* MetadataAuditTests.swift */; };
 		7980962F418939825A0317E8 /* MetadataSyncActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1827F74FB21B975949149778 /* MetadataSyncActivity.swift */; };
@@ -205,6 +207,7 @@
 		C0159059E634FA79B86530D5 /* PeopleLibraryRepositoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DF237B6B6C1F44979F0D803 /* PeopleLibraryRepositoryTests.swift */; };
 		C308CFF384FCB8F0E387D5AE /* SupportBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1F61EC3ED2F318802DDF460 /* SupportBundle.swift */; };
 		C3CBB46C8BE573486C7D1B3A /* AuthorizedFaceMatchingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3049A8F4220A23FA184B23BB /* AuthorizedFaceMatchingTests.swift */; };
+		C4153566D28DE031D09492AE /* AutoDevelopDraftService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B1DB316397156BA1A329B3 /* AutoDevelopDraftService.swift */; };
 		C4E064A09FD348F8DBC2DF17 /* SyncRuntimeSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E93E3863E7CE51C640F3CCF /* SyncRuntimeSupport.swift */; };
 		C59FEB0268DFF93AFE0BAA03 /* UploadNamingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A3135E3B7AE16B13F9085BD /* UploadNamingTests.swift */; };
 		C6591CB1C66AA79DB767AAD6 /* MetadataCalendarCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC5DD7F9670E3114DCB8DD33 /* MetadataCalendarCoordinator.swift */; };
@@ -240,9 +243,11 @@
 		DFB99354063CFEF34DE76C8E /* MetadataWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F668C295458EA4DCCB46EF8 /* MetadataWriter.swift */; };
 		E12472C84BB8371D3508BBFB /* MetadataSyncSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3A2D6F5AD2A2701FD04AA11 /* MetadataSyncSettingsView.swift */; };
 		E261AE3C6E134CD554685987 /* MetadataGeocodingSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 442AE118CB2A317175A1EEAF /* MetadataGeocodingSettingsView.swift */; };
+		E4927EE918413CAEDBC8088C /* AutoDevelopCameraRawSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BDF6A86304FC572B48A7377 /* AutoDevelopCameraRawSettings.swift */; };
 		E5FD5D5E661AAEFF8AE0EE29 /* MetadataGeocodingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 460965EA4D3BFCA79ADD3827 /* MetadataGeocodingService.swift */; };
 		E77DD4988514A3BF3D326B5E /* MetadataXMPValidation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5EFCF2254DA5A4D261200CF /* MetadataXMPValidation.swift */; };
 		E7B7FB038B110CB915F59A9F /* FaceRecognitionEmbeddingCodecTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7554C792225ACDEF185D1DB1 /* FaceRecognitionEmbeddingCodecTests.swift */; };
+		E7DECDF362722797E2124C99 /* AutoDraftSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30F1FF335419D194F876AD78 /* AutoDraftSyncTests.swift */; };
 		E99CE24CEE8D89850CC5772E /* ServerProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7AF60A3923F21701F379868 /* ServerProfile.swift */; };
 		EA92EB4FBB105356154EC1DA /* FTPListingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21199D2C1CA349452587E48F /* FTPListingTests.swift */; };
 		EB1AFB8D3CB600D800AC354C /* SFTPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A410C80EF820D8FCA6B3000 /* SFTPTransport.swift */; };
@@ -338,6 +343,7 @@
 		304A4483E49FF0C6138E198D /* MetadataGeofenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataGeofenceTests.swift; sourceTree = "<group>"; };
 		30978DC45B262D8C7E18A029 /* MetadataCalendarSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataCalendarSettingsView.swift; sourceTree = "<group>"; };
 		30E9B274485FB5B8B56F1FF5 /* AuraFaceRecognitionRuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuraFaceRecognitionRuntimeTests.swift; sourceTree = "<group>"; };
+		30F1FF335419D194F876AD78 /* AutoDraftSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoDraftSyncTests.swift; sourceTree = "<group>"; };
 		312739F289E7DEE5475728B9 /* MetadataPhotographerViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataPhotographerViews.swift; sourceTree = "<group>"; };
 		31EA25E7DCBA617A1ABBF49C /* VoiceMemoTranscriptionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceMemoTranscriptionService.swift; sourceTree = "<group>"; };
 		32608BA7D3F42C8E7D5FE9C4 /* MetadataCalendarMigrationCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataCalendarMigrationCoordinatorTests.swift; sourceTree = "<group>"; };
@@ -407,6 +413,7 @@
 		679AE22A6DA5596AB0D08913 /* SourceSignatureRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceSignatureRepository.swift; sourceTree = "<group>"; };
 		69E33806E9DDC4EEA10E5146 /* embedding.fem2.base64 */ = {isa = PBXFileReference; path = embedding.fem2.base64; sourceTree = "<group>"; };
 		6BAEAB2262411B4C82CA5F4B /* MetadataCalendarNamespaceStorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataCalendarNamespaceStorageTests.swift; sourceTree = "<group>"; };
+		6BDF6A86304FC572B48A7377 /* AutoDevelopCameraRawSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoDevelopCameraRawSettings.swift; sourceTree = "<group>"; };
 		6BEF64F5094273F5CED52D82 /* PhotographerProfileRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotographerProfileRepository.swift; sourceTree = "<group>"; };
 		6D08A4DCF03FB39971112D2D /* PhotographerMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotographerMapView.swift; sourceTree = "<group>"; };
 		6D1E4B1B6D1EC921FAB3E2C5 /* MetadataProgrammingCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataProgrammingCoordinator.swift; sourceTree = "<group>"; };
@@ -480,12 +487,14 @@
 		AEBFC3619E18FAEF57CE4516 /* PeopleLibraryController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeopleLibraryController.swift; sourceTree = "<group>"; };
 		AED8A942C6CBC2911165A52D /* JobsWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JobsWindowView.swift; sourceTree = "<group>"; };
 		B0AB6F63199B4C259A2D5B0F /* MetadataCalendarMigrationStorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataCalendarMigrationStorageTests.swift; sourceTree = "<group>"; };
+		B0B1DB316397156BA1A329B3 /* AutoDevelopDraftService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoDevelopDraftService.swift; sourceTree = "<group>"; };
 		B2745B822AD45CDF06BB3463 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B34A420FE98F0F609E208B52 /* FaceRecognitionEmbeddingCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FaceRecognitionEmbeddingCodec.swift; sourceTree = "<group>"; };
 		B4C0484744C0A440263B8FBB /* VersionedStoreCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VersionedStoreCodec.swift; sourceTree = "<group>"; };
 		B5EFCF2254DA5A4D261200CF /* MetadataXMPValidation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataXMPValidation.swift; sourceTree = "<group>"; };
 		B6F8355FC14D367480034FA8 /* EndpointSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EndpointSession.swift; sourceTree = "<group>"; };
 		BA9524A5EE736DEEEC94976B /* ConfigurationTransferCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigurationTransferCoordinator.swift; sourceTree = "<group>"; };
+		BB3E8D7B48DCDC8A51E265C9 /* AutoDevelopImageAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoDevelopImageAnalyzer.swift; sourceTree = "<group>"; };
 		BC25AACD3C7F08B23B371518 /* FileFilterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileFilterTests.swift; sourceTree = "<group>"; };
 		BEB828412ECEBBD9478815F7 /* AuraFaceRecognitionRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuraFaceRecognitionRuntime.swift; sourceTree = "<group>"; };
 		BF900C39827A06F26F21FF1A /* AagedalFTPSyncSmokeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AagedalFTPSyncSmokeTests.swift; sourceTree = "<group>"; };
@@ -501,6 +510,7 @@
 		C769CD8FE965C38E92B65B2A /* Version3MigrationSourceCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Version3MigrationSourceCatalogTests.swift; sourceTree = "<group>"; };
 		C825D129220D272794E62F74 /* AuraFace-LICENSE.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "AuraFace-LICENSE.md"; sourceTree = "<group>"; };
 		C8996AE137A4EDDF29A341FD /* PeopleLibraryEditorPayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeopleLibraryEditorPayload.swift; sourceTree = "<group>"; };
+		C950567CF6D0E86E8135F24E /* MetadataAutoDraftSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataAutoDraftSettings.swift; sourceTree = "<group>"; };
 		C978231C3238C1EB67BF06AA /* Version3BootstrapCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Version3BootstrapCoordinatorTests.swift; sourceTree = "<group>"; };
 		CA5BB233E4D7D06021927929 /* AuraFaceZIPArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuraFaceZIPArchive.swift; sourceTree = "<group>"; };
 		CB1AFA414888CD48716FB116 /* Version3SignatureConversion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Version3SignatureConversion.swift; sourceTree = "<group>"; };
@@ -611,6 +621,7 @@
 			children = (
 				937FD9EED413E474E9F6903E /* Endpoint.swift */,
 				8DF972CA42278237F9D4F9F1 /* MetadataAudit.swift */,
+				C950567CF6D0E86E8135F24E /* MetadataAutoDraftSettings.swift */,
 				F02E14B784149DDFFF502ADA /* MetadataAutomation.swift */,
 				F14DE83CA5F0B7929D0D911F /* MetadataCalendarMerge.swift */,
 				254DB69814E24065108EE9FE /* MetadataCalendarMigrationJournal.swift */,
@@ -626,6 +637,16 @@
 				D33608A378F662B9B2EB5B3D /* SyncJob.swift */,
 			);
 			path = Models;
+			sourceTree = "<group>";
+		};
+		55195E8787B7F198B36C0D2F /* AutoDevelop */ = {
+			isa = PBXGroup;
+			children = (
+				6BDF6A86304FC572B48A7377 /* AutoDevelopCameraRawSettings.swift */,
+				B0B1DB316397156BA1A329B3 /* AutoDevelopDraftService.swift */,
+				BB3E8D7B48DCDC8A51E265C9 /* AutoDevelopImageAnalyzer.swift */,
+			);
+			path = AutoDevelop;
 			sourceTree = "<group>";
 		};
 		5A5B7B2232CC4990C8032066 = {
@@ -814,6 +835,7 @@
 				3452533D474B065274D589DA /* ResolvedMetadataChanges.swift */,
 				A659465FE2D338CF7AC80D0A /* StructuredKeywordLibraryStore.swift */,
 				7B438501C7588778AC3E6481 /* StructuredKeywords.swift */,
+				55195E8787B7F198B36C0D2F /* AutoDevelop */,
 			);
 			path = Metadata;
 			sourceTree = "<group>";
@@ -831,6 +853,7 @@
 				EC8A38B35A18B3F9EAAAD5BE /* AuthorizedFaceEvaluationTests.swift */,
 				3049A8F4220A23FA184B23BB /* AuthorizedFaceMatchingTests.swift */,
 				24C37B5BC1EBC4F88CC700B7 /* AuthorizedMediaAcceptanceTests.swift */,
+				30F1FF335419D194F876AD78 /* AutoDraftSyncTests.swift */,
 				9C7B57A47D6AE4FF9FA83D5B /* ConfigurationTransferActivationTests.swift */,
 				61206E0435FCE509729F69A0 /* ConfigurationTransferCoordinatorTests.swift */,
 				D0EAD657F152BADDBE31F18A /* ConfigurationTransferTests.swift */,
@@ -1094,7 +1117,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					33C93B57B9FBF25FBBBC2DDA = {
 						ProvisioningStyle = Automatic;
@@ -1230,6 +1253,7 @@
 				928EE893CF6B074EB7E42A1A /* AuthorizedFaceEvaluationTests.swift in Sources */,
 				C3CBB46C8BE573486C7D1B3A /* AuthorizedFaceMatchingTests.swift in Sources */,
 				9EF5FBCA567D14959BF473FF /* AuthorizedMediaAcceptanceTests.swift in Sources */,
+				E7DECDF362722797E2124C99 /* AutoDraftSyncTests.swift in Sources */,
 				5745C7E7A629C9CCA2B88A64 /* ConfigurationTransferActivationTests.swift in Sources */,
 				5662C3ECC707EE19CDE34F51 /* ConfigurationTransferCoordinatorTests.swift in Sources */,
 				0F49E4F6EC05AB6395A4F2FA /* ConfigurationTransferTests.swift in Sources */,
@@ -1358,6 +1382,9 @@
 				D7ADF91B812749C2A1EA0759 /* AuraFaceR100.mlpackage in Sources */,
 				CDE55FF5B96E3A986561F394 /* AuraFaceRecognitionRuntime.swift in Sources */,
 				56F2F9179911C19017095411 /* AuraFaceZIPArchive.swift in Sources */,
+				E4927EE918413CAEDBC8088C /* AutoDevelopCameraRawSettings.swift in Sources */,
+				C4153566D28DE031D09492AE /* AutoDevelopDraftService.swift in Sources */,
+				6E6BE56F86AB274E5A8F3153 /* AutoDevelopImageAnalyzer.swift in Sources */,
 				DD890A84CAE2AFEDC0CC074A /* BookmarkAccess.swift in Sources */,
 				78E76550FCE1E41E8F93D38E /* BundledAuraFaceModel.swift in Sources */,
 				722ABE105EDC15C3573C7321 /* ConfigurationTransfer.swift in Sources */,
@@ -1391,6 +1418,7 @@
 				4C23A97FAFCF7CE29838096B /* MetadataAudit.swift in Sources */,
 				9B0FC1A1FB7FED9F4DC35A82 /* MetadataAuditRepository.swift in Sources */,
 				7F1B8EE88CA9893389E3669F /* MetadataAuditTrailView.swift in Sources */,
+				784B1679C8B83FE83459DCCE /* MetadataAutoDraftSettings.swift in Sources */,
 				3FBFF9A0279BF1DF967DA0AA /* MetadataAutomation.swift in Sources */,
 				AB8AD1E06E2EA55829E4304F /* MetadataCalendarClient.swift in Sources */,
 				56CABDDCE3CBF2B80168876E /* MetadataCalendarConflictView.swift in Sources */,

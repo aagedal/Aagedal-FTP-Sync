@@ -69,6 +69,10 @@ struct LocalEndpointSession: EndpointSession, EndpointFileLookupSession, @unchec
     }
 
     func listFiles() async throws -> [String: SyncFile] {
+        try await listFiles(includeSubdirectories: true)
+    }
+
+    func listFiles(includeSubdirectories: Bool) async throws -> [String: SyncFile] {
         let measurementStart = operationMeasurement.map { _ in ContinuousClock.now }
         defer {
             if let measurementStart {
@@ -85,11 +89,15 @@ struct LocalEndpointSession: EndpointSession, EndpointFileLookupSession, @unchec
         }
         let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+        if !includeSubdirectories {
+            options.insert(.skipsSubdirectoryDescendants)
+        }
         var enumerationError: Error?
         guard let enumerator = fileManager.enumerator(
             at: root,
             includingPropertiesForKeys: Array(keys),
-            options: [.skipsPackageDescendants],
+            options: options,
             errorHandler: { _, error in
                 enumerationError = error
                 return false
@@ -110,7 +118,9 @@ struct LocalEndpointSession: EndpointSession, EndpointFileLookupSession, @unchec
             let path = url.path
             guard path.hasPrefix(rootPrefix) else { continue }
             let relative = String(path.dropFirst(rootPrefix.count))
-            guard !relative.isEmpty, !PathSafety.isInternalStagingPath(relative) else { continue }
+            guard !relative.isEmpty,
+                  includeSubdirectories || !relative.contains("/"),
+                  !PathSafety.isInternalStagingPath(relative) else { continue }
             if let existing = files[relative],
                !PathSafety.hasIdenticalRepresentation(existing.relativePath, relative) {
                 throw AppError.transferFailed(

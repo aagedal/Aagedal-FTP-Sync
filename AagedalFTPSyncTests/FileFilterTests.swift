@@ -174,4 +174,37 @@ final class FileFilterTests: XCTestCase {
         XCTAssertTrue(filter.includes(path: "new.jpg", modifiedAt: now.addingTimeInterval(-3_599), now: now))
         XCTAssertFalse(filter.includes(path: "old.jpg", modifiedAt: now.addingTimeInterval(-3_601), now: now))
     }
+
+    func testIgnoreSubfoldersIsOptInAndRejectsNestedPaths() throws {
+        var filter = FileFilter(preset: .photos)
+        XCTAssertFalse(filter.ignoresSubfolders)
+        XCTAssertNil(filter.ignoreSubfolders)
+        XCTAssertTrue(filter.includes(path: "desk/TA_001.JPG", modifiedAt: Date()))
+
+        filter.ignoresSubfolders = true
+        XCTAssertEqual(filter.ignoreSubfolders, true)
+        XCTAssertTrue(filter.includesFilename(path: "TA_001.JPG"))
+        XCTAssertTrue(filter.includesFileType(path: "TA_001.JPG"))
+        XCTAssertTrue(filter.includes(path: "TA_001.JPG", modifiedAt: Date()))
+
+        for nested in ["desk/TA_001.JPG", "desk/nested/TA_001.NEF", "desk/TA_001.xmp", ".hidden/TA_001.JPG"] {
+            XCTAssertFalse(filter.includesFilename(path: nested), nested)
+            XCTAssertFalse(filter.includesFileType(path: nested), nested)
+            XCTAssertFalse(filter.includes(path: nested, modifiedAt: Date()), nested)
+        }
+
+        let encoded = try JSONEncoder().encode(filter)
+        XCTAssertEqual(try JSONDecoder().decode(FileFilter.self, from: encoded), filter)
+
+        filter.ignoresSubfolders = false
+        XCTAssertNil(filter.ignoreSubfolders)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(filter), as: UTF8.self).contains("ignoreSubfolders"))
+
+        let legacy = try JSONDecoder().decode(
+            FileFilter.self,
+            from: Data(#"{"preset":"photos","customExtensions":"jpg","includeHiddenFiles":false}"#.utf8)
+        )
+        XCTAssertFalse(legacy.ignoresSubfolders)
+        XCTAssertTrue(legacy.includes(path: "desk/TA_001.JPG", modifiedAt: Date()))
+    }
 }

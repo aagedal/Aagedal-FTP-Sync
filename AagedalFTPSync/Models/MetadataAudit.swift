@@ -154,11 +154,13 @@ struct MetadataProcessingAuditEvidence: Codable, Equatable, Sendable {
     let geocodingDecision: GeocodingDecision?
     let placeFields: [String: FieldOutcome]?
     let voiceMemoNote: String?
+    let autoDraftNote: String?
 
     /// Literal processing has no frozen template context and keeps its old audit shape.
     init?(result: MetadataProcessingResult) {
         guard let context = result.context else { return nil }
         voiceMemoNote = result.voiceMemoNote
+        autoDraftNote = result.autoDraftNote
         processingDate = context.processingDate
         processingTimeZoneIdentifier = context.processingTimeZone.identifier
         if let capture = context.captureDate {
@@ -416,6 +418,7 @@ struct MetadataProcessingFingerprint: Codable, Equatable, Sendable {
         assignment: MetadataAssignment?,
         geocoding: MetadataGeocodingSettings?,
         faceRecognition: MetadataFaceRecognitionSettings?,
+        autoDraft: MetadataAutoDraftSettings? = nil,
         timestampPolicy: MetadataTimestampPolicy,
         processingTimeZone: TimeZone,
         dependencyRevisions: [String: String] = [:],
@@ -426,6 +429,7 @@ struct MetadataProcessingFingerprint: Codable, Equatable, Sendable {
             assignment: assignment,
             geocoding: geocoding,
             faceRecognition: faceRecognition,
+            autoDraft: autoDraft,
             timestampPolicy: timestampPolicy,
             processingTimeZone: processingTimeZone
         )
@@ -459,6 +463,7 @@ struct MetadataProcessingFingerprint: Codable, Equatable, Sendable {
         assignment: MetadataAssignment?,
         geocoding: MetadataGeocodingSettings?,
         faceRecognition: MetadataFaceRecognitionSettings?,
+        autoDraft: MetadataAutoDraftSettings? = nil,
         timestampPolicy: MetadataTimestampPolicy,
         processingTimeZone: TimeZone
     ) throws -> String {
@@ -511,6 +516,11 @@ struct MetadataProcessingFingerprint: Codable, Equatable, Sendable {
         }
         canonical.appendOptional(faceRecognition) { digest, settings in
             digest.append(settings.appendToKeywords)
+        }
+        if let autoDraft {
+            canonical.append("auto-draft-v1")
+            canonical.append(autoDraft.mode.rawValue)
+            canonical.append(autoDraft.useFaceDetection)
         }
         return canonical.finalize()
     }

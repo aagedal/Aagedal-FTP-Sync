@@ -27,6 +27,11 @@ struct PhotographerEditor: View {
             Text("Used as the photographer name and IPTC Creator/byline.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Toggle("Skip automatic draft editing", isOn: $photographer.disablesAutoDraft)
+                .accessibilityIdentifier("photographer-disable-auto-draft")
+            Text("When enabled, jobs with Auto draft editing turned on will leave this photographer's photos unedited.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 

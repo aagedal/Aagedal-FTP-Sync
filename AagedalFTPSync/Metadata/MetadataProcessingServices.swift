@@ -6,15 +6,20 @@ import Foundation
 struct MetadataProcessingServices: Sendable {
     static let shared = MetadataProcessingServices()
     let transcribeVoiceMemo: @Sendable (URL) async throws -> VoiceMemoTranscript
+    let analyzeAutoDraft: @Sendable (URL, String, MetadataAutoDraftSettings) async throws -> ResolvedAutoDraftChanges?
     let offlineGeocoding: MetadataGeocodingService
     private let appleGeocoding: MetadataGeocodingService?
 
     init(transcribeVoiceMemo: @escaping @Sendable (URL) async throws -> VoiceMemoTranscript = {
              try await VoiceMemoTranscriptionService.shared.transcribe($0)
          },
+         analyzeAutoDraft: @escaping @Sendable (URL, String, MetadataAutoDraftSettings) async throws -> ResolvedAutoDraftChanges? = {
+             try await AutoDevelopImageAnalyzer.shared.analyze(fileURL: $0, relativePath: $1, settings: $2)
+         },
          offlineGeocoding: MetadataGeocodingService = OfflineMetadataGeocodingProvider.makeService(),
          appleGeocoding: MetadataGeocodingService? = AppleMetadataGeocodingProvider.makeService(allowSendingCoordinatesToApple: true)) {
         self.transcribeVoiceMemo = transcribeVoiceMemo
+        self.analyzeAutoDraft = analyzeAutoDraft
         self.offlineGeocoding = offlineGeocoding
         // Both factories are inert. Constructing the shared queue is not consent:
         // every operation must pass the persisted selection check below before use.
@@ -46,6 +51,17 @@ struct MetadataProcessingServices: Sendable {
             && FilterPreset.photos.extensions?.contains(
                 URL(fileURLWithPath: relativePath).pathExtension.lowercased()
             ) == true
+    }
+
+    static func autoDraftApplies(
+        to relativePath: String,
+        settings: MetadataAutoDraftSettings?,
+        matchedPhotographer: PhotographerProfile? = nil
+    ) -> Bool {
+        guard let settings, !settings.isExcluded(photographer: matchedPhotographer) else { return false }
+        return FilterPreset.photos.extensions?.contains(
+            URL(fileURLWithPath: relativePath).pathExtension.lowercased()
+        ) == true
     }
 }
 

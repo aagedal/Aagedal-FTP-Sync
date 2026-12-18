@@ -1,0 +1,234 @@
+import CoreGraphics
+import CoreImage
+import Foundation
+import ImageIO
+
+/// Result of running Auto Draft on a staged photo.
+struct ResolvedAutoDraftChanges: Equatable, Sendable {
+    let settings: AutoDevelopCameraRawSettings
+    let usesIncrementalWhiteBalance: Bool
+    let summary: String
+    let reviewReasons: [String]
+
+    init(
+        settings: AutoDevelopCameraRawSettings,
+        usesIncrementalWhiteBalance: Bool,
+        summary: String,
+        reviewReasons: [String] = []
+    ) {
+        self.settings = settings
+        self.usesIncrementalWhiteBalance = usesIncrementalWhiteBalance
+        self.summary = summary
+        self.reviewReasons = reviewReasons
+    }
+}
+
+/// Serialized, memory-bounded headless image decoder and Auto Draft solver for sync jobs.
+///
+/// Shares a single serial executor so concurrent jobs never overlap `CIRAWFilter` demosaics
+/// in memory, mirroring Photo Agent's `DevelopSourceDecodeService` + `AutoDevelopBatchService`.
+actor AutoDevelopImageAnalyzer {
+    static let shared = AutoDevelopImageAnalyzer()
+    static let dependencyRevision = "photo-agent-auto-draft-v1"
+    static let analysisMaxPixelSize: CGFloat = 1_024
+
+    nonisolated let executionQueue: DispatchSerialQueue
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        executionQueue.asUnownedSerialExecutor()
+    }
+
+    private let draftService: AutoDevelopDraftService
+
+    init(
+        draftService: AutoDevelopDraftService = AutoDevelopDraftService(),
+        executionQueue: DispatchSerialQueue = DispatchSerialQueue(
+            label: "no.aagedal.ftp-sync.auto-draft",
+            qos: .utility
+        )
+    ) {
+        self.draftService = draftService
+        self.executionQueue = executionQueue
+    }
+
+    func analyze(
+        fileURL: URL,
+        relativePath: String,
+        settings: MetadataAutoDraftSettings
+    ) async throws -> ResolvedAutoDraftChanges? {
+        try Task.checkCancellation()
+        guard let loaded = try Self.loadSource(fileURL: fileURL, relativePath: relativePath) else {
+            throw AppError.invalidConfiguration("Could not decode image for automatic draft editing.")
+        }
+        try Task.checkCancellation()
+
+        let options = AutoDevelopDraftOptions(
+            adjustWhiteBalance: true,
+            adjustTone: true,
+            adjustColor: true,
+            useFaceDetection: settings.useFaceDetection,
+            mode: settings.mode
+        )
+        guard let result = draftService.generateDraft(
+            for: loaded.image,
+            context: loaded.context,
+            existingSettings: nil,
+            options: options
+        ) else {
+            throw AppError.invalidConfiguration("Could not compute automatic draft adjustments for this image.")
+        }
+        try Task.checkCancellation()
+
+        guard result.settings.hasDevelopAdjustments else {
+            return nil
+        }
+
+        return ResolvedAutoDraftChanges(
+            settings: result.settings,
+            usesIncrementalWhiteBalance: loaded.context.usesIncrementalWhiteBalance,
+            summary: result.diagnostics.summaryNotice,
+            reviewReasons: result.diagnostics.reviewReasons
+        )
+    }
+
+    // MARK: - Bounded Source Decoding
+
+    private struct LoadedSource {
+        let image: CIImage
+        let context: AutoDevelopSourceContext
+    }
+
+    private static func loadSource(fileURL: URL, relativePath: String) throws -> LoadedSource? {
+        let orientation = fileEXIFOrientation(at: fileURL)
+        if MetadataWriter.usesXMPSidecar(for: relativePath) {
+            guard let raw = decodeRAW(
+                from: fileURL,
+                maxPixelSize: analysisMaxPixelSize,
+                orientation: orientation
+            ) else {
+                return nil
+            }
+            let context = AutoDevelopSourceContext(
+                usesIncrementalWhiteBalance: false,
+                asShotNeutralTemperature: Double(raw.neutralTemperature),
+                asShotNeutralTint: Double(raw.neutralTint),
+                sourceHasHDRHeadroom: true,
+                exifOrientation: orientation
+            )
+            return LoadedSource(image: raw.image, context: context)
+        } else {
+            guard let image = decodeNonRAW(from: fileURL, maxPixelSize: analysisMaxPixelSize) else {
+                return nil
+            }
+            let context = AutoDevelopSourceContext(
+                usesIncrementalWhiteBalance: true,
+                asShotNeutralTemperature: 6_500,
+                asShotNeutralTint: 0,
+                sourceHasHDRHeadroom: false,
+                exifOrientation: orientation
+            )
+            return LoadedSource(image: image, context: context)
+        }
+    }
+
+    private static func decodeRAW(
+        from url: URL,
+        maxPixelSize: CGFloat,
+        orientation: Int
+    ) -> (image: CIImage, neutralTemperature: Float, neutralTint: Float)? {
+        guard let filter = CIRAWFilter(imageURL: url) else { return nil }
+        filter.isDraftModeEnabled = false
+        filter.extendedDynamicRangeAmount = 2.0
+        if let cgOrientation = CGImagePropertyOrientation(rawValue: UInt32(orientation)) {
+            filter.orientation = cgOrientation
+        }
+        if let longestSide = nativeLongestSide(of: url), longestSide > maxPixelSize * 1.5 {
+            filter.scaleFactor = Float(maxPixelSize / longestSide)
+        }
+
+        let supported = filter.supportedDecoderVersions
+        let orderedRawValues = supported
+            .map(\.rawValue)
+            .filter { $0.first?.isNumber == true }
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+        let candidates: [CIRAWDecoderVersion?] = orderedRawValues.isEmpty
+            ? [nil]
+            : orderedRawValues.compactMap { raw in supported.first(where: { $0.rawValue == raw }) }
+
+        for candidate in candidates {
+            guard !Task.isCancelled else { return nil }
+            if let candidate {
+                filter.decoderVersion = candidate
+            }
+            let temperature = filter.neutralTemperature
+            let tint = filter.neutralTint
+            guard temperature.isFinite, temperature > 0, tint.isFinite,
+                  var output = filter.outputImage, !Task.isCancelled else { continue }
+            let extent = output.extent
+            guard extent.width.isFinite, extent.height.isFinite, extent.width > 0, extent.height > 0,
+                  extent.width < Double(Int.max), extent.height < Double(Int.max),
+                  Double(temperature) < Double(Int.max), abs(Double(tint)) < Double(Int.max) else { continue }
+            output = downsampleIfNeeded(output, maxPixelSize: maxPixelSize)
+            return (output, temperature, tint)
+        }
+        return nil
+    }
+
+    private static func decodeNonRAW(from url: URL, maxPixelSize: CGFloat) -> CIImage? {
+        // Fast ImageIO downsampled decode preserves orientation and avoids decoding huge full-res JPEGs.
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(maxPixelSize),
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return CIImage(cgImage: cgImage)
+            }
+        }
+        guard let ciImage = CIImage(
+            contentsOf: url,
+            options: [.applyOrientationProperty: true, .toneMapHDRtoSDR: false]
+        ) else {
+            return nil
+        }
+        return downsampleIfNeeded(ciImage, maxPixelSize: maxPixelSize)
+    }
+
+    private static func downsampleIfNeeded(_ image: CIImage, maxPixelSize: CGFloat) -> CIImage {
+        let extent = image.extent
+        let longestSide = max(extent.width, extent.height)
+        guard longestSide > maxPixelSize * 1.5, longestSide.isFinite else { return image }
+        let scale = maxPixelSize / longestSide
+        return image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    }
+
+    private static func nativeLongestSide(of url: URL) -> CGFloat? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pw = props[kCGImagePropertyPixelWidth] as? Int,
+              let ph = props[kCGImagePropertyPixelHeight] as? Int,
+              pw > 0, ph > 0 else { return nil }
+        return CGFloat(max(pw, ph))
+    }
+
+    private static func fileEXIFOrientation(at url: URL) -> Int {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return 1
+        }
+        func number(_ value: Any?) -> Int? { (value as? NSNumber)?.intValue }
+        if let direct = number(properties[kCGImagePropertyOrientation]), (1...8).contains(direct), direct != 1 {
+            return direct
+        }
+        if let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let value = number(tiff[kCGImagePropertyTIFFOrientation]), (1...8).contains(value), value != 1 {
+            return value
+        }
+        if let heic = properties[kCGImagePropertyHEICSDictionary] as? [CFString: Any],
+           let value = number(heic[kCGImagePropertyOrientation]), (1...8).contains(value) {
+            return value
+        }
+        return 1
+    }
+}

@@ -1330,7 +1330,12 @@ final class AppStore: ObservableObject {
         do {
             let leftPassword = try persistenceCoordinator.password(for: job.left)
             let rightPassword = try persistenceCoordinator.password(for: job.right)
-            let result = try await engine.run(job: job, leftPassword: leftPassword, rightPassword: rightPassword)
+            let result = try await engine.run(
+                job: job,
+                leftPassword: leftPassword,
+                rightPassword: rightPassword,
+                knownPhotographers: photographerLibrary
+            )
             let completedAt = Date()
             transferTotals.record(jobID: jobID, fileCount: result.transferred)
             recordMetadataAudit(result.metadataReport, jobID: jobID)
@@ -1441,7 +1446,8 @@ final class AppStore: ObservableObject {
                 conflictPolicy: conflictPolicy,
                 latestOutcomes: latestMetadataAuditOutcomes(for: jobID),
                 leftPassword: leftPassword,
-                rightPassword: rightPassword
+                rightPassword: rightPassword,
+                knownPhotographers: photographerLibrary
             )
             recordMetadataAudit(result.metadataReport, jobID: jobID)
             metadataReprocessPhases[jobID] = Task.isCancelled ? .cancelled : .succeeded(Date(), result)
@@ -1511,7 +1517,8 @@ final class AppStore: ObservableObject {
                 filter: filter,
                 latestOutcomes: latestMetadataAuditOutcomes(for: jobID),
                 leftPassword: leftPassword,
-                rightPassword: rightPassword
+                rightPassword: rightPassword,
+                knownPhotographers: photographerLibrary
             )
             try Task.checkCancellation()
             metadataReprocessPhases[jobID] = .ready(Date(), scope, filter, result)

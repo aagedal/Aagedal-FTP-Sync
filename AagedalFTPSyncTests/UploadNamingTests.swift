@@ -145,4 +145,44 @@ final class UploadNamingTests: XCTestCase {
             }
         }
     }
+
+    func testUploadNamingRespectsIgnoreSubfolders() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = root.appendingPathComponent("local")
+        let remoteRoot = root.appendingPathComponent("remote")
+        try FileManager.default.createDirectory(at: local.appendingPathComponent("nested"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: true)
+
+        func endpoint(_ url: URL) throws -> Endpoint {
+            Endpoint(
+                kind: .local,
+                localPath: url.path,
+                bookmark: try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+            )
+        }
+
+        let sourceEndpoint = try endpoint(local)
+        let source = try LocalEndpointSession(endpoint: sourceEndpoint)
+        let destination = try LocalEndpointSession(endpoint: endpoint(remoteRoot))
+        try Data("root-file".utf8).write(to: local.appendingPathComponent("TA_001.JPG"))
+        try Data("nested-file".utf8).write(to: local.appendingPathComponent("nested/TA_002.JPG"))
+
+        var job = SyncJob()
+        job.left = sourceEndpoint
+        job.right = Endpoint(kind: .ftp, host: "example.org", username: "editor")
+        job.direction = .leftToRight
+        job.filter = FileFilter(preset: .photos, ignoreSubfolders: true)
+        job.uploadNaming = UploadNaming(addStandardSuffix: true)
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json")),
+            sessionFactory: { entry, _, _ -> any EndpointSession in entry.kind.isRemote ? destination : source }
+        )
+        let result = try await engine.run(job: job, leftPassword: nil, rightPassword: nil)
+        XCTAssertEqual(result.transferred, 1)
+        let uploaded = try await destination.listFiles()
+        XCTAssertEqual(Set(uploaded.keys), ["TA_001_aftpsync.JPG"])
+    }
 }

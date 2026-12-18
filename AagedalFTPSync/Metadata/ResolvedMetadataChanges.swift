@@ -42,6 +42,7 @@ struct ResolvedMetadataChanges: Equatable, Sendable {
     let existingFieldPolicy: MetadataExistingFieldPolicy
     let places: ResolvedMetadataPlaceChanges?
     let faceNames: ResolvedFaceNameChanges?
+    let autoDraft: ResolvedAutoDraftChanges?
     let descriptionBaseline: String?
 
     /// Keywords have already been normalized by the resolver. Preserve their
@@ -53,6 +54,7 @@ struct ResolvedMetadataChanges: Equatable, Sendable {
         existingFieldPolicy: MetadataExistingFieldPolicy = .standard,
         places: ResolvedMetadataPlaceChanges? = nil,
         faceNames: ResolvedFaceNameChanges? = nil,
+        autoDraft: ResolvedAutoDraftChanges? = nil,
         descriptionBaseline: String? = nil
     ) {
         self.headline = headline.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -64,6 +66,7 @@ struct ResolvedMetadataChanges: Equatable, Sendable {
         self.existingFieldPolicy = existingFieldPolicy
         self.places = places
         self.faceNames = faceNames
+        self.autoDraft = autoDraft
         self.descriptionBaseline = descriptionBaseline
     }
 

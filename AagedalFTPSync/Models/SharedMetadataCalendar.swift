@@ -89,6 +89,7 @@ struct SharedMetadataDocument: Codable, Equatable, Sendable {
             if let previous = original.photographers.first(where: { $0.id == result.photographers[index].id }) {
                 result.photographers[index].workHours = previous.workHours
                 result.photographers[index].workHourOverrides = previous.workHourOverrides
+                result.photographers[index].disableAutoDraft = previous.disableAutoDraft
             }
         }
         // An empty remote calendar is valid even if local automatic processing was enabled.

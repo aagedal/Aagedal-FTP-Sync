@@ -15,7 +15,11 @@ actor UploadNamingSession: EndpointSession {
     }
 
     func listFiles() async throws -> [String: SyncFile] {
-        let files = try await source.listFiles()
+        try await listFiles(includeSubdirectories: !filter.ignoresSubfolders)
+    }
+
+    func listFiles(includeSubdirectories: Bool) async throws -> [String: SyncFile] {
+        let files = try await source.listFiles(includeSubdirectories: includeSubdirectories && !filter.ignoresSubfolders)
         var result: [String: SyncFile] = [:]
         var mappedOriginals: [String: SyncFile] = [:]
         // Keep companions even when XMP is not selected by the extension filter.

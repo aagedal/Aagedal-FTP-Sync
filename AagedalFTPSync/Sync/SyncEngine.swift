@@ -298,7 +298,12 @@ struct SyncEngine: Sendable {
         self.localReprocessSessionFactory = localReprocessSessionFactory
     }
 
-    func run(job: SyncJob, leftPassword: String?, rightPassword: String?) async throws -> SyncResult {
+    func run(
+        job: SyncJob,
+        leftPassword: String?,
+        rightPassword: String?,
+        knownPhotographers: [PhotographerProfile] = []
+    ) async throws -> SyncResult {
         let runID = UUID()
         eventLogger.record(SyncLogEvent(
             runID: runID,
@@ -312,6 +317,7 @@ struct SyncEngine: Sendable {
                 job: job,
                 leftPassword: leftPassword,
                 rightPassword: rightPassword,
+                knownPhotographers: knownPhotographers,
                 runID: runID
             )
             eventLogger.record(SyncLogEvent(
@@ -388,6 +394,7 @@ struct SyncEngine: Sendable {
         job: SyncJob,
         leftPassword: String?,
         rightPassword: String?,
+        knownPhotographers: [PhotographerProfile] = [],
         runID: UUID
     ) async throws -> SyncResult {
         var jobSnapshot = job
@@ -465,6 +472,7 @@ struct SyncEngine: Sendable {
                     jobID: job.id
                 )
             }
+            let includeSubdirectories = !job.filter.ignoresSubfolders
             let leftListingTask: Task<[String: SyncFile], any Error>
             let rightListingTask: Task<[String: SyncFile], any Error>
             switch job.direction {
@@ -475,7 +483,8 @@ struct SyncEngine: Sendable {
                         endpointKind: job.right.kind,
                         role: .right,
                         runID: runID,
-                        jobID: job.id
+                        jobID: job.id,
+                        includeSubdirectories: includeSubdirectories
                     )
                 }
                 leftListingTask = Task {
@@ -485,6 +494,7 @@ struct SyncEngine: Sendable {
                         role: .left,
                         runID: runID,
                         jobID: job.id,
+                        includeSubdirectories: includeSubdirectories,
                         onCompletedDirectory: { listing in
                             let destinationFiles = try await rightListingTask.value
                             try await publishEarlyFiles(
@@ -494,6 +504,7 @@ struct SyncEngine: Sendable {
                                 to: right,
                                 destinationFiles: destinationFiles,
                                 job: job,
+                                knownPhotographers: knownPhotographers,
                                 runID: runID,
                                 state: earlyTransferState
                             )
@@ -507,7 +518,8 @@ struct SyncEngine: Sendable {
                         endpointKind: job.left.kind,
                         role: .left,
                         runID: runID,
-                        jobID: job.id
+                        jobID: job.id,
+                        includeSubdirectories: includeSubdirectories
                     )
                 }
                 rightListingTask = Task {
@@ -517,6 +529,7 @@ struct SyncEngine: Sendable {
                         role: .right,
                         runID: runID,
                         jobID: job.id,
+                        includeSubdirectories: includeSubdirectories,
                         onCompletedDirectory: { listing in
                             let destinationFiles = try await leftListingTask.value
                             try await publishEarlyFiles(
@@ -526,6 +539,7 @@ struct SyncEngine: Sendable {
                                 to: left,
                                 destinationFiles: destinationFiles,
                                 job: job,
+                                knownPhotographers: knownPhotographers,
                                 runID: runID,
                                 state: earlyTransferState
                             )
@@ -539,7 +553,8 @@ struct SyncEngine: Sendable {
                         endpointKind: job.left.kind,
                         role: .left,
                         runID: runID,
-                        jobID: job.id
+                        jobID: job.id,
+                        includeSubdirectories: includeSubdirectories
                     )
                 }
                 rightListingTask = Task {
@@ -548,7 +563,8 @@ struct SyncEngine: Sendable {
                         endpointKind: job.right.kind,
                         role: .right,
                         runID: runID,
-                        jobID: job.id
+                        jobID: job.id,
+                        includeSubdirectories: includeSubdirectories
                     )
                 }
             }
@@ -585,13 +601,15 @@ struct SyncEngine: Sendable {
                 try validateCompleteOutputNamespace(
                     sourceFiles: leftFiles,
                     destinationFiles: rightFiles,
-                    job: job
+                    job: job,
+                    knownPhotographers: knownPhotographers
                 )
             case .rightToLeft:
                 try validateCompleteOutputNamespace(
                     sourceFiles: rightFiles,
                     destinationFiles: leftFiles,
-                    job: job
+                    job: job,
+                    knownPhotographers: knownPhotographers
                 )
             case .bidirectional:
                 break
@@ -610,6 +628,7 @@ struct SyncEngine: Sendable {
                     processedDestination: processedDestination,
                     processedFiles: processedFiles,
                     job: job,
+                    knownPhotographers: knownPhotographers,
                     runID: runID,
                     earlySnapshot: earlySnapshot
                 )
@@ -624,6 +643,7 @@ struct SyncEngine: Sendable {
                     processedDestination: processedDestination,
                     processedFiles: processedFiles,
                     job: job,
+                    knownPhotographers: knownPhotographers,
                     runID: runID,
                     earlySnapshot: earlySnapshot
                 )
@@ -672,14 +692,16 @@ struct SyncEngine: Sendable {
                         jobID: job.id,
                         sourceEndpoint: job.left,
                         sourceRelativePaths: Array(leftFiles.keys) + (Self.usesVoiceMemos(job.metadataAutomation) ? VoiceMemoCompanion.receipts(in: leftFiles).map(\.relativePath) : []),
-                        destinationRelativePaths: rightFiles.keys
+                        destinationRelativePaths: rightFiles.keys,
+                        includeSubdirectories: includeSubdirectories
                     )
                 case .rightToLeft:
                     try await sourceSignatureRepository.reconcile(
                         jobID: job.id,
                         sourceEndpoint: job.right,
                         sourceRelativePaths: Array(rightFiles.keys) + (Self.usesVoiceMemos(job.metadataAutomation) ? VoiceMemoCompanion.receipts(in: rightFiles).map(\.relativePath) : []),
-                        destinationRelativePaths: leftFiles.keys
+                        destinationRelativePaths: leftFiles.keys,
+                        includeSubdirectories: includeSubdirectories
                     )
                 case .bidirectional:
                     break
@@ -766,6 +788,7 @@ struct SyncEngine: Sendable {
         role: SyncLogEndpointRole,
         runID: UUID,
         jobID: UUID,
+        includeSubdirectories: Bool = true,
         onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)? = nil
     ) async throws -> [String: SyncFile] {
         eventLogger.record(SyncLogEvent(
@@ -781,10 +804,11 @@ struct SyncEngine: Sendable {
             let files: [String: SyncFile]
             if let onCompletedDirectory {
                 files = try await session.listFilesIncrementally(
+                    includeSubdirectories: includeSubdirectories,
                     onCompletedDirectory: onCompletedDirectory
                 )
             } else {
-                files = try await session.listFiles()
+                files = try await session.listFiles(includeSubdirectories: includeSubdirectories)
             }
             eventLogger.record(SyncLogEvent(
                 runID: runID,
@@ -848,6 +872,7 @@ struct SyncEngine: Sendable {
         latestOutcomes: [String: MetadataAuditEntry] = [:],
         leftPassword: String? = nil,
         rightPassword: String? = nil,
+        knownPhotographers: [PhotographerProfile] = [],
         isPreflight: Bool = false
     ) async throws -> MetadataReprocessResult {
         try Task.checkCancellation()
@@ -861,8 +886,9 @@ struct SyncEngine: Sendable {
         }
         let automation = job.metadataAutomation?.isEnabled == true ? job.metadataAutomation : nil
         let geocodingEnabled = job.metadataGeocoding?.isEnabled == true
-        guard automation != nil || geocodingEnabled || job.metadataFaceRecognition != nil else {
-            throw AppError.invalidConfiguration("Enable and save automatic metadata, geocoding, or face recognition before reprocessing files.")
+        let autoDraftEnabled = job.metadataAutoDraft != nil
+        guard automation != nil || geocodingEnabled || job.metadataFaceRecognition != nil || autoDraftEnabled else {
+            throw AppError.invalidConfiguration("Enable and save automatic metadata, geocoding, face recognition, or auto draft editing before reprocessing files.")
         }
         if let message = job.validationMessage { throw AppError.invalidConfiguration(message) }
         if let message = automation?.validationMessage {
@@ -906,7 +932,9 @@ struct SyncEngine: Sendable {
             destinationEndpoint, job.usesManagedFolderStructure ? .syncedFiles : nil
         )
         try destination.validateMetadataRecoveryIsResolved()
-        let destinationFiles = try await destination.listFiles()
+        let destinationFiles = try await destination.listFiles(
+            includeSubdirectories: !job.filter.ignoresSubfolders
+        )
         // Reprocessing never contacts the source: times and source evidence come
         // from what was recorded at download, plus the local files themselves.
         let files = destinationFiles.values
@@ -915,6 +943,11 @@ struct SyncEngine: Sendable {
                 automation != nil
                     || MetadataProcessingServices.geocodingApplies(to: $0.relativePath, settings: job.metadataGeocoding)
                     || MetadataProcessingServices.faceRecognitionApplies(to: $0.relativePath, settings: job.metadataFaceRecognition)
+                    || MetadataProcessingServices.autoDraftApplies(
+                        to: $0.relativePath,
+                        settings: job.metadataAutoDraft,
+                        matchedPhotographer: job.matchingPhotographer(for: $0.relativePath, knownPhotographers: knownPhotographers)
+                    )
             }
             .filter { file in
                 guard let scopedPhotographerID else { return true }
@@ -947,6 +980,8 @@ struct SyncEngine: Sendable {
             candidates: files,
             sourceFiles: destinationFiles, automation: automation, geocoding: job.metadataGeocoding,
             faceRecognition: job.metadataFaceRecognition,
+            autoDraft: job.metadataAutoDraft,
+            knownPhotographers: knownPhotographers,
             enforceLocalPathRules: true, occupiedDestinationPaths: Set(destinationFiles.keys))
         // Each download records the source time. Without it, a destination date
         // is only usable when the job preserved source dates; a download date
@@ -1065,8 +1100,19 @@ struct SyncEngine: Sendable {
                     continue
                 }
             }
+            let matchedPhotographer = job.matchingPhotographer(
+                for: file.relativePath,
+                knownPhotographers: knownPhotographers
+            )
+            let fileAutoDraftApplies = MetadataProcessingServices.autoDraftApplies(
+                to: file.relativePath,
+                settings: job.metadataAutoDraft,
+                matchedPhotographer: matchedPhotographer
+            )
+            let effectiveAutoDraft = fileAutoDraftApplies ? job.metadataAutoDraft : nil
             let independentProcessing = MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: job.metadataGeocoding)
                 || MetadataProcessingServices.faceRecognitionApplies(to: file.relativePath, settings: job.metadataFaceRecognition)
+                || fileAutoDraftApplies
             if assignment == nil && !independentProcessing {
                 if scope.isClip { continue }
                 skipped += 1
@@ -1099,6 +1145,8 @@ struct SyncEngine: Sendable {
                     service: geocodingService, services: metadataServices,
                     faceRecognition: job.metadataFaceRecognition,
                     faceRecognitionContext: faceRecognitionContext,
+                    autoDraft: effectiveAutoDraft,
+                    matchedPhotographer: matchedPhotographer,
                     voiceMemoURL: memoURL, voiceMemoIssue: memoIssue,
                     fileURL: temporaryURL, relativePath: file.relativePath,
                     processingDate: processingDate,
@@ -1139,6 +1187,7 @@ struct SyncEngine: Sendable {
                     sourceFile: sourceEvidence, sourceSidecar: sourceSidecarEvidence,
                     assignment: assignment, geocoding: job.metadataGeocoding,
                     faceRecognition: job.metadataFaceRecognition,
+                    autoDraft: effectiveAutoDraft,
                     timestampPolicy: automation?.timestampPolicy ?? .sourceModification,
                     processingTimeZone: try job.metadataOperationTimeZone ?? TimeZone(secondsFromGMT: 0)!,
                     processing: processing, primaryURL: temporaryURL,
@@ -1161,6 +1210,7 @@ struct SyncEngine: Sendable {
             let activated = processing.context != nil
                 || job.metadataGeocoding?.isEnabled == true
                 || job.metadataFaceRecognition != nil
+                || fileAutoDraftApplies
             if activated && !processing.hasProposedChanges {
                 guard processing.resolutionComplete else {
                     failed += 1
@@ -1189,6 +1239,7 @@ struct SyncEngine: Sendable {
                         sourceFile: sourceEvidence, sourceSidecar: sourceSidecarEvidence,
                         assignment: assignment, geocoding: job.metadataGeocoding,
                         faceRecognition: job.metadataFaceRecognition,
+                        autoDraft: effectiveAutoDraft,
                         timestampPolicy: automation?.timestampPolicy ?? .sourceModification,
                         processingTimeZone: try job.metadataOperationTimeZone ?? TimeZone(secondsFromGMT: 0)!,
                         processing: processing, primaryURL: temporaryURL,
@@ -1252,6 +1303,7 @@ struct SyncEngine: Sendable {
                         sourceFile: sourceEvidence, sourceSidecar: sourceSidecarEvidence,
                         assignment: assignment, geocoding: job.metadataGeocoding,
                         faceRecognition: job.metadataFaceRecognition,
+                        autoDraft: effectiveAutoDraft,
                         timestampPolicy: automation?.timestampPolicy ?? .sourceModification,
                         processingTimeZone: try job.metadataOperationTimeZone ?? TimeZone(secondsFromGMT: 0)!,
                         processing: processing, primaryURL: temporaryURL,
@@ -1340,6 +1392,7 @@ struct SyncEngine: Sendable {
                     sourceFile: sourceEvidence, sourceSidecar: sourceSidecarEvidence,
                     assignment: assignment, geocoding: job.metadataGeocoding,
                     faceRecognition: job.metadataFaceRecognition,
+                    autoDraft: effectiveAutoDraft,
                     timestampPolicy: automation?.timestampPolicy ?? .sourceModification,
                     processingTimeZone: try job.metadataOperationTimeZone ?? TimeZone(secondsFromGMT: 0)!,
                     processing: processing, primaryURL: temporaryURL,
@@ -1464,7 +1517,8 @@ struct SyncEngine: Sendable {
         filter: MetadataReprocessFilter = .staleOrIncomplete,
         latestOutcomes: [String: MetadataAuditEntry] = [:],
         leftPassword: String? = nil,
-        rightPassword: String? = nil
+        rightPassword: String? = nil,
+        knownPhotographers: [PhotographerProfile] = []
     ) async throws -> MetadataReprocessPreflight {
         let result = try await reprocessExistingLocalFiles(
             job: job,
@@ -1474,6 +1528,7 @@ struct SyncEngine: Sendable {
             latestOutcomes: latestOutcomes,
             leftPassword: leftPassword,
             rightPassword: rightPassword,
+            knownPhotographers: knownPhotographers,
             isPreflight: true
         )
         return MetadataReprocessPreflight(
@@ -1513,7 +1568,8 @@ struct SyncEngine: Sendable {
     private func validateCompleteOutputNamespace(
         sourceFiles: [String: SyncFile],
         destinationFiles: [String: SyncFile],
-        job: SyncJob
+        job: SyncJob,
+        knownPhotographers: [PhotographerProfile] = []
     ) throws {
         let eligible = sourceFiles.values.filter {
             job.filter.includes(path: $0.filterPath, modifiedAt: $0.modifiedAt)
@@ -1529,6 +1585,8 @@ struct SyncEngine: Sendable {
             automation: job.metadataAutomation,
             geocoding: job.metadataGeocoding,
             faceRecognition: job.metadataFaceRecognition,
+            autoDraft: job.metadataAutoDraft,
+            knownPhotographers: knownPhotographers,
             enforceLocalPathRules: job.destinationEndpoint?.kind == .local,
             occupiedDestinationPaths: Set(destinationFiles.keys)
         )
@@ -1648,6 +1706,7 @@ struct SyncEngine: Sendable {
         to destination: any EndpointSession,
         destinationFiles: [String: SyncFile],
         job: SyncJob,
+        knownPhotographers: [PhotographerProfile] = [],
         runID: UUID,
         state: EarlyTransferState
     ) async throws {
@@ -1687,6 +1746,8 @@ struct SyncEngine: Sendable {
             automation: job.metadataAutomation,
             geocoding: job.metadataGeocoding,
             faceRecognition: job.metadataFaceRecognition,
+            autoDraft: job.metadataAutoDraft,
+            knownPhotographers: knownPhotographers,
             enforceLocalPathRules: true,
             occupiedDestinationPaths: Set(destinationFiles.keys)
         )
@@ -1696,12 +1757,18 @@ struct SyncEngine: Sendable {
                 for: file,
                 sourceFiles: directoryFiles,
                 automation: job.metadataAutomation, geocoding: job.metadataGeocoding,
-                faceRecognition: job.metadataFaceRecognition
+                faceRecognition: job.metadataFaceRecognition,
+                autoDraft: job.metadataAutoDraft,
+                knownPhotographers: knownPhotographers
             ).allSatisfy { destinationFiles[$0] == nil }
         }
         let claimed = await state.claim(absentCandidates)
         for file in claimed {
             let processingDate = await state.processingDate(for: file.relativePath, proposed: now())
+            let matchedPhotographer = job.matchingPhotographer(
+                for: file.relativePath,
+                knownPhotographers: knownPhotographers
+            )
             do {
                 try Task.checkCancellation()
                 let outcome = try await transfer(
@@ -1717,6 +1784,8 @@ struct SyncEngine: Sendable {
                     metadataAutomation: job.metadataAutomation,
                     metadataGeocoding: job.metadataGeocoding,
                     metadataFaceRecognition: job.metadataFaceRecognition,
+                    metadataAutoDraft: job.metadataAutoDraft,
+                    matchedPhotographer: matchedPhotographer,
                     processingDate: processingDate,
                     processingTimeZone: try job.metadataOperationTimeZone,
                     sortProcessedFilesByPhotographer: false,
@@ -1739,6 +1808,11 @@ struct SyncEngine: Sendable {
                         ? directoryFiles[MetadataWriter.sidecarRelativePath(for: file.relativePath)] : nil,
                     trackSourceSignature: job.usesDownloadModificationTime
                         || MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: job.metadataGeocoding)
+                        || MetadataProcessingServices.autoDraftApplies(
+                            to: file.relativePath,
+                            settings: job.metadataAutoDraft,
+                            matchedPhotographer: matchedPhotographer
+                        )
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -1760,14 +1834,17 @@ struct SyncEngine: Sendable {
         sourceFiles: [String: SyncFile],
         automation: MetadataAutomation?,
         geocoding: MetadataGeocodingSettings? = nil,
-        faceRecognition: MetadataFaceRecognitionSettings? = nil
+        faceRecognition: MetadataFaceRecognitionSettings? = nil,
+        autoDraft: MetadataAutoDraftSettings? = nil,
+        knownPhotographers: [PhotographerProfile] = []
     ) -> [String] {
         var paths = [file.relativePath]
         guard MetadataWriter.usesXMPSidecar(for: file.relativePath) else { return paths }
         let sidecarPath = MetadataWriter.sidecarRelativePath(for: file.relativePath)
         if sourceFiles[sidecarPath] != nil || mayGenerateSidecar(
             file, automation: automation, geocoding: geocoding,
-            faceRecognition: faceRecognition
+            faceRecognition: faceRecognition, autoDraft: autoDraft,
+            knownPhotographers: knownPhotographers
         ) {
             paths.append(sidecarPath)
         }
@@ -1783,6 +1860,7 @@ struct SyncEngine: Sendable {
         processedDestination: (any EndpointSession)?,
         processedFiles: [String: SyncFile],
         job: SyncJob,
+        knownPhotographers: [PhotographerProfile] = [],
         runID: UUID,
         earlySnapshot: EarlyTransferSnapshot = .empty
     ) async throws -> (transferred: Int, processed: Int, metadataReport: MetadataRunReport, pendingSourceFiles: [String]) {
@@ -1804,7 +1882,9 @@ struct SyncEngine: Sendable {
             sourceFiles[path].map { potentialOutputPaths(
                 for: $0, sourceFiles: sourceFiles,
                 automation: job.metadataAutomation, geocoding: job.metadataGeocoding,
-                faceRecognition: job.metadataFaceRecognition
+                faceRecognition: job.metadataFaceRecognition,
+                autoDraft: job.metadataAutoDraft,
+                knownPhotographers: knownPhotographers
             ) } ?? [path]
         })
         var deferredComparisons: Set<String> = []
@@ -1818,9 +1898,18 @@ struct SyncEngine: Sendable {
                earlySignature.matches(file, timestampTolerance: tolerance) {
                 continue
             }
+            let matchedPhotographer = job.matchingPhotographer(
+                for: file.relativePath,
+                knownPhotographers: knownPhotographers
+            )
             let willRewriteMetadata = (job.metadataAutomation?
                 .matchesPhotographer(relativePath: file.relativePath) == true
-                || MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: job.metadataGeocoding))
+                || MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: job.metadataGeocoding)
+                || MetadataProcessingServices.autoDraftApplies(
+                    to: file.relativePath,
+                    settings: job.metadataAutoDraft,
+                    matchedPhotographer: matchedPhotographer
+                ))
                 && !MetadataWriter.usesXMPSidecar(for: file.relativePath)
             let destinationFile = effectiveDestinationFiles[file.relativePath]
             let sourceSidecar = MetadataWriter.usesXMPSidecar(for: file.relativePath)
@@ -1828,7 +1917,9 @@ struct SyncEngine: Sendable {
             let destinationSidecar = sourceSidecar.flatMap { effectiveDestinationFiles[$0.relativePath] }
             let mayRewriteSidecar = mayGenerateSidecar(
                 file, automation: job.metadataAutomation, geocoding: job.metadataGeocoding,
-                faceRecognition: job.metadataFaceRecognition
+                faceRecognition: job.metadataFaceRecognition,
+                autoDraft: job.metadataAutoDraft,
+                knownPhotographers: knownPhotographers
             )
             var destinationNeedsTransfer = needsTransfer(
                 file,
@@ -1904,6 +1995,8 @@ struct SyncEngine: Sendable {
                 || (processedDestination != nil && shouldAttemptProcessedMove(
                     file, automation: job.metadataAutomation, geocoding: job.metadataGeocoding,
                     faceRecognition: job.metadataFaceRecognition,
+                    autoDraft: job.metadataAutoDraft,
+                    knownPhotographers: knownPhotographers,
                     savedSignature: savedSignatures[file.relativePath]
                 )) {
                 preliminaryCandidates.append(file)
@@ -1918,7 +2011,9 @@ struct SyncEngine: Sendable {
             sourceFiles[path].map { potentialOutputPaths(
                 for: $0, sourceFiles: sourceFiles,
                 automation: job.metadataAutomation, geocoding: job.metadataGeocoding,
-                faceRecognition: job.metadataFaceRecognition
+                faceRecognition: job.metadataFaceRecognition,
+                autoDraft: job.metadataAutoDraft,
+                knownPhotographers: knownPhotographers
             ) } ?? [path]
         })
         let candidates = preliminaryCandidates
@@ -1930,6 +2025,8 @@ struct SyncEngine: Sendable {
             automation: job.metadataAutomation,
             geocoding: job.metadataGeocoding,
             faceRecognition: job.metadataFaceRecognition,
+            autoDraft: job.metadataAutoDraft,
+            knownPhotographers: knownPhotographers,
             enforceLocalPathRules: job.destinationEndpoint?.kind == .local,
             occupiedDestinationPaths: Set(effectiveDestinationFiles.keys)
         )
@@ -1981,10 +2078,16 @@ struct SyncEngine: Sendable {
                    !(processedDestination != nil && shouldAttemptProcessedMove(
                        file, automation: job.metadataAutomation, geocoding: job.metadataGeocoding,
                        faceRecognition: job.metadataFaceRecognition,
+                       autoDraft: job.metadataAutoDraft,
+                       knownPhotographers: knownPhotographers,
                        savedSignature: savedSignatures[file.relativePath]
                    )) {
                     continue
                 }
+                let matchedPhotographer = job.matchingPhotographer(
+                    for: file.relativePath,
+                    knownPhotographers: knownPhotographers
+                )
                 outcome = try await transfer(
                     file,
                     from: source,
@@ -1998,6 +2101,8 @@ struct SyncEngine: Sendable {
                     metadataAutomation: job.metadataAutomation,
                     metadataGeocoding: job.metadataGeocoding,
                     metadataFaceRecognition: job.metadataFaceRecognition,
+                    metadataAutoDraft: job.metadataAutoDraft,
+                    matchedPhotographer: matchedPhotographer,
                     processingDate: processingDate,
                     processingTimeZone: try job.metadataOperationTimeZone,
                     sortProcessedFilesByPhotographer: job.sortsProcessedFilesByPhotographer,
@@ -2078,7 +2183,16 @@ struct SyncEngine: Sendable {
             if earlySnapshot.signatures[file.relativePath] == nil {
                 transferred += 1
             }
+            let matchedPhotographer = job.matchingPhotographer(
+                for: file.relativePath,
+                knownPhotographers: knownPhotographers
+            )
             let independentProcessing = MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: job.metadataGeocoding)
+                || MetadataProcessingServices.autoDraftApplies(
+                    to: file.relativePath,
+                    settings: job.metadataAutoDraft,
+                    matchedPhotographer: matchedPhotographer
+                )
             if !(independentProcessing && deferredFailureDescription != nil),
                independentProcessing || outcome.embeddedMetadataApplied || file.tracksRepeatedDownload || job.usesDownloadModificationTime {
                 pendingSourceSignatures.append(file)
@@ -2389,6 +2503,7 @@ struct SyncEngine: Sendable {
         assignment: MetadataAssignment?,
         geocoding: MetadataGeocodingSettings?,
         faceRecognition: MetadataFaceRecognitionSettings?,
+        autoDraft: MetadataAutoDraftSettings? = nil,
         timestampPolicy: MetadataTimestampPolicy,
         processingTimeZone: TimeZone,
         processing: MetadataProcessingResult,
@@ -2405,6 +2520,7 @@ struct SyncEngine: Sendable {
         }
         dependencies.merge(processing.recognitionDependencyRevisions) { _, newest in newest }
         dependencies.merge(processing.voiceMemoDependencyRevisions) { _, newest in newest }
+        dependencies.merge(processing.autoDraftDependencyRevisions) { _, newest in newest }
         var outputs = [MetadataProcessingFingerprint.OutputArtifact(
             role: "primary",
             relativePath: relativePath,
@@ -2423,6 +2539,7 @@ struct SyncEngine: Sendable {
             assignment: assignment,
             geocoding: geocoding,
             faceRecognition: faceRecognition,
+            autoDraft: autoDraft,
             timestampPolicy: timestampPolicy,
             processingTimeZone: processingTimeZone,
             dependencyRevisions: dependencies,
@@ -2475,6 +2592,8 @@ struct SyncEngine: Sendable {
         metadataAutomation: MetadataAutomation?,
         metadataGeocoding: MetadataGeocodingSettings? = nil,
         metadataFaceRecognition: MetadataFaceRecognitionSettings? = nil,
+        metadataAutoDraft: MetadataAutoDraftSettings? = nil,
+        matchedPhotographer: PhotographerProfile? = nil,
         processingDate: Date = Date(),
         processingTimeZone: TimeZone? = nil,
         sortProcessedFilesByPhotographer: Bool,
@@ -2582,9 +2701,16 @@ struct SyncEngine: Sendable {
         var sidecarImport: (url: URL, file: SyncFile)?
         var auditEntry: MetadataAuditEntry?
         var embeddedMetadataApplied = false
+        let fileAutoDraftApplies = MetadataProcessingServices.autoDraftApplies(
+            to: file.relativePath,
+            settings: metadataAutoDraft,
+            matchedPhotographer: matchedPhotographer
+        )
+        let effectiveAutoDraft = fileAutoDraftApplies ? metadataAutoDraft : nil
         if metadataAssignment != nil
             || MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: metadataGeocoding)
-            || MetadataProcessingServices.faceRecognitionApplies(to: file.relativePath, settings: metadataFaceRecognition) {
+            || MetadataProcessingServices.faceRecognitionApplies(to: file.relativePath, settings: metadataFaceRecognition)
+            || fileAutoDraftApplies {
             var processingResult: MetadataProcessingResult?
             do {
                 let effectiveProcessingTimeZone = processingTimeZone ?? TimeZone(secondsFromGMT: 0)!
@@ -2602,6 +2728,8 @@ struct SyncEngine: Sendable {
                     service: geocodingService, services: metadataServices,
                     faceRecognition: metadataFaceRecognition,
                     faceRecognitionContext: faceRecognitionContext,
+                    autoDraft: effectiveAutoDraft,
+                    matchedPhotographer: matchedPhotographer,
                     voiceMemoURL: memoURL, voiceMemoIssue: memoIssue,
                     fileURL: temporaryURL, relativePath: file.relativePath,
                     processingDate: processingDate, processingTimeZone: effectiveProcessingTimeZone)
@@ -2613,6 +2741,7 @@ struct SyncEngine: Sendable {
                         sourceFile: file, sourceSidecar: sourceSidecar,
                         assignment: metadataAssignment, geocoding: metadataGeocoding,
                         faceRecognition: metadataFaceRecognition,
+                        autoDraft: effectiveAutoDraft,
                         timestampPolicy: activeAutomation?.timestampPolicy ?? .sourceModification,
                         processingTimeZone: effectiveProcessingTimeZone,
                         processing: processing, primaryURL: temporaryURL,
@@ -2622,7 +2751,9 @@ struct SyncEngine: Sendable {
                         relativePath: file.relativePath, status: processing.resolutionComplete ? .skipped : .failed,
                         timestampPolicy: activeAutomation?.timestampPolicy ?? .sourceModification,
                         scheduledAt: scheduledAt, assignment: metadataAssignment,
-                        detail: processing.resolutionComplete ? "Existing metadata was preserved; no fields were proposed." : "Requested metadata could not resolve; the original file was transferred unchanged.",
+                        detail: processing.resolutionComplete
+                            ? (processing.autoDraftNote ?? "Existing metadata was preserved; no fields were proposed.")
+                            : "Requested metadata could not resolve; the original file was transferred unchanged.",
                         processingEvidence: MetadataProcessingAuditEvidence(result: processing),
                         processingFingerprint: fingerprint,
                         recognitionEvidence: processing.recognitionEvidence)
@@ -2665,6 +2796,7 @@ struct SyncEngine: Sendable {
                         sourceFile: file, sourceSidecar: sourceSidecar,
                         assignment: metadataAssignment, geocoding: metadataGeocoding,
                         faceRecognition: metadataFaceRecognition,
+                        autoDraft: effectiveAutoDraft,
                         timestampPolicy: activeAutomation?.timestampPolicy ?? .sourceModification,
                         processingTimeZone: effectiveProcessingTimeZone,
                         processing: processing, primaryURL: importedURL,
@@ -2679,7 +2811,7 @@ struct SyncEngine: Sendable {
                         scheduledAt: scheduledAt,
                         assignment: metadataAssignment,
                         swiftExifWarnings: writeResult.warnings,
-                        detail: processing.resolutionComplete ? nil : "Partial metadata was applied; unresolved fields were preserved and the source was retained.",
+                        detail: processing.resolutionComplete ? processing.autoDraftNote : "Partial metadata was applied; unresolved fields were preserved and the source was retained.",
                         processingEvidence: MetadataProcessingAuditEvidence(result: processing),
                         processingFingerprint: fingerprint,
                         recognitionEvidence: processing.recognitionEvidence
@@ -2962,6 +3094,8 @@ struct SyncEngine: Sendable {
         automation: MetadataAutomation?,
         geocoding: MetadataGeocodingSettings? = nil,
         faceRecognition: MetadataFaceRecognitionSettings? = nil,
+        autoDraft: MetadataAutoDraftSettings? = nil,
+        knownPhotographers: [PhotographerProfile] = [],
         enforceLocalPathRules: Bool,
         occupiedDestinationPaths: Set<String> = []
     ) throws {
@@ -2985,7 +3119,8 @@ struct SyncEngine: Sendable {
             let willPublishSidecar = sourceFiles[sidecarPath] != nil
                 || mayGenerateSidecar(
                     candidate, automation: automation, geocoding: geocoding,
-                    faceRecognition: faceRecognition
+                    faceRecognition: faceRecognition, autoDraft: autoDraft,
+                    knownPhotographers: knownPhotographers
                 )
             if willPublishSidecar {
                 try register(sidecarPath, owner: candidate.relativePath)
@@ -3002,15 +3137,44 @@ struct SyncEngine: Sendable {
         }
     }
 
+    private func matchedPhotographer(
+        for relativePath: String,
+        automation: MetadataAutomation?,
+        knownPhotographers: [PhotographerProfile]
+    ) -> PhotographerProfile? {
+        var byID: [UUID: PhotographerProfile] = [:]
+        for profile in knownPhotographers { byID[profile.id] = profile }
+        for profile in automation?.photographers ?? [] { byID[profile.id] = profile }
+        return byID.values.compactMap { photographer -> (PhotographerProfile, Int)? in
+            guard let length = photographer.matchingPrefixLength(relativePath: relativePath) else { return nil }
+            return (photographer, length)
+        }.sorted {
+            if $0.1 != $1.1 { return $0.1 > $1.1 }
+            return $0.0.id.uuidString < $1.0.id.uuidString
+        }.first?.0
+    }
+
     private func shouldAttemptProcessedMove(
         _ file: SyncFile,
         automation: MetadataAutomation?,
         geocoding: MetadataGeocodingSettings? = nil,
         faceRecognition: MetadataFaceRecognitionSettings? = nil,
+        autoDraft: MetadataAutoDraftSettings? = nil,
+        knownPhotographers: [PhotographerProfile] = [],
         savedSignature: SourceFileSignature? = nil
     ) -> Bool {
+        let matched = matchedPhotographer(
+            for: file.relativePath,
+            automation: automation,
+            knownPhotographers: knownPhotographers
+        )
         if MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: geocoding)
-            || MetadataProcessingServices.faceRecognitionApplies(to: file.relativePath, settings: faceRecognition) {
+            || MetadataProcessingServices.faceRecognitionApplies(to: file.relativePath, settings: faceRecognition)
+            || MetadataProcessingServices.autoDraftApplies(
+                to: file.relativePath,
+                settings: autoDraft,
+                matchedPhotographer: matched
+            ) {
             return savedSignature?.matches(file, timestampTolerance: tolerance) != true
         }
         guard let automation, automation.isEnabled,
@@ -3031,10 +3195,22 @@ struct SyncEngine: Sendable {
         _ file: SyncFile,
         automation: MetadataAutomation?,
         geocoding: MetadataGeocodingSettings? = nil,
-        faceRecognition: MetadataFaceRecognitionSettings? = nil
+        faceRecognition: MetadataFaceRecognitionSettings? = nil,
+        autoDraft: MetadataAutoDraftSettings? = nil,
+        knownPhotographers: [PhotographerProfile] = []
     ) -> Bool {
         if MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: geocoding) { return true }
         if MetadataProcessingServices.faceRecognitionApplies(to: file.relativePath, settings: faceRecognition) { return true }
+        let matched = matchedPhotographer(
+            for: file.relativePath,
+            automation: automation,
+            knownPhotographers: knownPhotographers
+        )
+        if MetadataProcessingServices.autoDraftApplies(
+            to: file.relativePath,
+            settings: autoDraft,
+            matchedPhotographer: matched
+        ) { return true }
         guard let automation, automation.isEnabled else { return false }
         return automation.matchesPhotographer(relativePath: file.relativePath)
     }

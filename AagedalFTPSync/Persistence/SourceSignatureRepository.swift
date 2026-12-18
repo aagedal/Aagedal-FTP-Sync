@@ -250,10 +250,20 @@ actor SourceSignatureRepository {
         sourceEndpoint: Endpoint,
         sourceRelativePaths: some Collection<String>,
         destinationRelativePaths: some Collection<String>,
-        observedAt: Date = Date()
+        observedAt: Date = Date(),
+        includeSubdirectories: Bool = true
     ) throws {
         let database = try openDatabaseIfNeeded()
         let sourceKey = SourceIdentity(endpoint: sourceEndpoint).databaseKey
+        // When sub-folders are ignored, leave previously recorded sub-folder
+        // signatures intact so re-enabling sub-folders later keeps their history.
+        let scopeCondition = includeSubdirectories
+            ? ""
+            : """
+                  AND (instr(relative_path, '/') = 0
+                       OR (instr(relative_path, '/.voice-memo-') > 1
+                           AND instr(substr(relative_path, 1, instr(relative_path, '/.voice-memo-') - 1), '/') = 0))
+              """
         try inTransaction(database, operation: "reconcile") {
             try replaceTemporaryPaths(
                 table: "current_source_paths",
@@ -289,6 +299,7 @@ actor SourceSignatureRepository {
                 WHERE job_id = ? AND source_key = ?
                   AND relative_path NOT IN (SELECT relative_path FROM current_source_paths)
                   AND relative_path NOT IN (SELECT relative_path FROM current_destination_paths)
+                \(scopeCondition)
                 """,
                 in: database
             )
@@ -302,6 +313,7 @@ actor SourceSignatureRepository {
                 DELETE FROM source_signatures
                 WHERE job_id = ? AND source_key = ? AND last_seen_at < ?
                   AND relative_path NOT IN (SELECT relative_path FROM current_source_paths)
+                \(scopeCondition)
                 """,
                 in: database
             )
