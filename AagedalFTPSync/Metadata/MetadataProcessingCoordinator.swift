@@ -403,7 +403,7 @@ enum MetadataProcessingCoordinator {
            ) {
             try Task.checkCancellation()
             let autoDraftRevisions = ["auto-draft": AutoDevelopImageAnalyzer.dependencyRevision]
-            if try MetadataWriter.hasExistingCameraRawDevelopSettings(at: fileURL, relativePath: relativePath) {
+            if try MetadataWriter.hasExternalCameraRawDevelopSettings(at: fileURL, relativePath: relativePath) {
                 result.autoDraftNote = "Auto Draft skipped: existing Camera Raw edits preserved."
                 result.autoDraftDependencyRevisions = autoDraftRevisions
             } else {

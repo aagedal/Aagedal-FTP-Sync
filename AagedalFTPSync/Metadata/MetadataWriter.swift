@@ -702,21 +702,98 @@ enum MetadataWriter {
         assessments.append(appendingUnique(changes.names, to: personInImage) == personInImage ? .matches : .willChange)
     }
 
-    /// Returns `true` when the file (or its RAW XMP sidecar) already carries Camera Raw
-    /// develop adjustments so Auto Draft never overwrites an existing edit.
-    static func hasExistingCameraRawDevelopSettings(at fileURL: URL, relativePath: String) throws -> Bool {
-        let xmp: XMPData?
+    private static let autoDraftNamespace = "https://aagedal.no/ftp-sync/auto-draft/1.0/"
+    private static let photoAgentNamespace = "http://aagedal.me/ns/photo/1.0/"
+
+    private static let autoDraftManagedCRSProperties: [String] = [
+        "WhiteBalance", "Temperature", "Tint",
+        "IncrementalTemperature", "IncrementalTint",
+        "Exposure2012", "Contrast2012", "Highlights2012", "Shadows2012",
+        "Whites2012", "Blacks2012", "Saturation", "Vibrance",
+    ]
+
+    private static func cameraRawXMP(at fileURL: URL, relativePath: String) throws -> XMPData? {
         if usesXMPSidecar(for: relativePath) {
             if let sidecar = try readExistingGeocodingSidecar(at: fileURL) {
-                xmp = sidecar
-            } else {
-                xmp = try? ImageMetadata.read(from: fileURL).xmp
+                return sidecar
             }
-        } else {
-            xmp = try ImageMetadata.read(from: fileURL).xmp
+            return try? ImageMetadata.read(from: fileURL).xmp
         }
-        guard let xmp else { return false }
+        return try ImageMetadata.read(from: fileURL).xmp
+    }
+
+    private static func autoDraftDigest(in xmp: XMPData) -> String {
+        var hasher = SHA256()
+        func feed(_ text: String) {
+            let utf8 = Data(text.utf8)
+            var length = UInt64(utf8.count).bigEndian
+            hasher.update(data: Data(bytes: &length, count: MemoryLayout<UInt64>.size))
+            hasher.update(data: utf8)
+        }
+        func feedValue(_ value: XMPValue) {
+            switch value {
+            case .simple(let s):
+                feed("s"); feed(s)
+            case .array(let items):
+                feed("a"); feed(String(items.count))
+                for item in items { feed(item) }
+            case .langAlternative(let s):
+                feed("la"); feed(s)
+            case .languageAlternative(let items):
+                feed("las"); feed(String(items.count))
+                for item in items { feed(item.language); feed(item.value) }
+            case .structure(let fields):
+                feed("st"); feed(String(fields.count))
+                for key in fields.keys.sorted() {
+                    feed(key)
+                    if let nested = fields[key] { feedValue(nested) }
+                }
+            case .structuredArray(let items):
+                feed("sa"); feed(String(items.count))
+                for item in items {
+                    feed(String(item.count))
+                    for key in item.keys.sorted() {
+                        feed(key)
+                        if let nested = item[key] { feedValue(nested) }
+                    }
+                }
+            }
+        }
+        let crsProperties = xmp.properties(in: XMPNamespace.crs)
+        for name in crsProperties.keys.sorted() {
+            feed(name)
+            if let value = crsProperties[name] { feedValue(value) }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Returns `true` when the file (or its RAW XMP sidecar) carries any Camera Raw
+    /// develop adjustments (whether written manually or by Auto Draft).
+    static func hasExistingCameraRawDevelopSettings(at fileURL: URL, relativePath: String) throws -> Bool {
+        guard let xmp = try cameraRawXMP(at: fileURL, relativePath: relativePath) else { return false }
         return hasCameraRawDevelopSettings(in: xmp)
+    }
+
+    /// Returns `true` when the existing `crs:` block still matches the exact SHA-256
+    /// digest recorded when Auto Draft wrote it (no external/manual edits since).
+    static func isUntouchedAutoDraft(in xmp: XMPData) -> Bool {
+        guard hasCameraRawDevelopSettings(in: xmp),
+              xmp.properties(in: photoAgentNamespace).isEmpty,
+              let recorded = xmp.simpleValue(namespace: autoDraftNamespace, property: "outputSHA256") else {
+            return false
+        }
+        return recorded == autoDraftDigest(in: xmp)
+    }
+
+    /// Returns `true` when the file carries Camera Raw edits that were not solely produced
+    /// (untouched) by Auto Draft — i.e., manual edits that must be preserved on reprocess.
+    static func hasExternalCameraRawDevelopSettings(in xmp: XMPData) -> Bool {
+        hasCameraRawDevelopSettings(in: xmp) && !isUntouchedAutoDraft(in: xmp)
+    }
+
+    static func hasExternalCameraRawDevelopSettings(at fileURL: URL, relativePath: String) throws -> Bool {
+        guard let xmp = try cameraRawXMP(at: fileURL, relativePath: relativePath) else { return false }
+        return hasExternalCameraRawDevelopSettings(in: xmp)
     }
 
     static func hasCameraRawDevelopSettings(in xmp: XMPData) -> Bool {
@@ -780,8 +857,12 @@ enum MetadataWriter {
         guard let autoDraft else { return }
         let fields = autoDraftCRSFields(for: autoDraft)
         guard !fields.isEmpty else { return }
-        // Defense in depth: never overwrite existing Camera Raw edits even if called directly.
-        guard !hasCameraRawDevelopSettings(in: xmp) else { return }
+        // Defense in depth: never overwrite manual/external Camera Raw edits,
+        // while allowing reprocessing to replace an untouched Auto Draft.
+        guard !hasExternalCameraRawDevelopSettings(in: xmp) else { return }
+        for property in autoDraftManagedCRSProperties {
+            xmp.removeValue(namespace: XMPNamespace.crs, property: property)
+        }
         if xmp.simpleValue(namespace: XMPNamespace.crs, property: "Version") == nil {
             xmp.setValue(.simple(autoDraft.settings.version ?? "15.4"), namespace: XMPNamespace.crs, property: "Version")
         }
@@ -798,6 +879,7 @@ enum MetadataWriter {
         for (property, value) in fields {
             xmp.setValue(.simple(value), namespace: XMPNamespace.crs, property: property)
         }
+        xmp.setValue(.simple(autoDraftDigest(in: xmp)), namespace: autoDraftNamespace, property: "outputSHA256")
     }
 
     private static func assessAutoDraft(
@@ -812,15 +894,18 @@ enum MetadataWriter {
             assessments.append(.willChange)
             return
         }
+        let fieldMap = Dictionary(uniqueKeysWithValues: fields)
+        let managedMatch = autoDraftManagedCRSProperties.allSatisfy { property in
+            xmp.simpleValue(namespace: XMPNamespace.crs, property: property) == fieldMap[property]
+        }
         let allMatch = xmp.simpleValue(namespace: XMPNamespace.crs, property: "HasSettings") == "True"
             && xmp.simpleValue(namespace: XMPNamespace.crs, property: "AlreadyApplied") == "False"
             && xmp.simpleValue(namespace: XMPNamespace.crs, property: "CompatibleVersion") == "234881024"
-            && fields.allSatisfy { property, value in
-                xmp.simpleValue(namespace: XMPNamespace.crs, property: property) == value
-            }
+            && managedMatch
+            && isUntouchedAutoDraft(in: xmp)
         if allMatch {
             assessments.append(.matches)
-        } else if hasCameraRawDevelopSettings(in: xmp) {
+        } else if hasExternalCameraRawDevelopSettings(in: xmp) {
             assessments.append(.preserved)
         } else {
             assessments.append(.willChange)

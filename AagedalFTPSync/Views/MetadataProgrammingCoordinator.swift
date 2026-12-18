@@ -132,11 +132,38 @@ final class MetadataProgrammingCoordinator: ObservableObject {
     }
 
     func canReprocessMetadata(in store: AppStore) -> Bool {
-        guard let loadedJobID, let job = selectedJob(in: store), job.id == loadedJobID,
-              !store.isSuspendedForExternalWriter,
-              store.metadataFaceRecognitionRuntimeBlocker(for: job) == nil else { return false }
-        return canReprocessMetadata(for: job, faceRecognitionRuntimeAvailable: store.faceRecognitionContext != nil)
-            && !store.isJobBusy(loadedJobID)
+        reprocessDisabledReason(in: store) == nil
+    }
+
+    func reprocessDisabledReason(in store: AppStore) -> String? {
+        guard let loadedJobID, let job = selectedJob(in: store), job.id == loadedJobID else {
+            return "Select a saved job before reprocessing."
+        }
+        if store.isSuspendedForExternalWriter {
+            return "Configuration is locked by another instance. Wait until editing resumes."
+        }
+        if store.isJobResetting(loadedJobID) {
+            return "Wait for Reset Job to finish before reprocessing."
+        }
+        if isReprocessing(in: store) || store.isMetadataReprocessBlockedByActiveOperation(loadedJobID) {
+            return "Reprocessing is already in progress for this job."
+        }
+        if !canEnableMetadata(for: job) {
+            return "Automatic metadata requires a one-way job with a local destination."
+        }
+        if let blocker = store.metadataFaceRecognitionRuntimeBlocker(for: job) {
+            return blocker
+        }
+        if let validationMessage = draft.validationMessage {
+            return validationMessage
+        }
+        if draft.isEnabled && draft.timestampPolicy == .localArrival {
+            return "Arrival timestamps were not recorded for existing files. Choose source modification or camera capture time."
+        }
+        if !(draft.isEnabled || job.metadataGeocoding?.isEnabled == true || job.metadataFaceRecognition != nil || job.metadataAutoDraft != nil) {
+            return "Enable scheduled metadata, geocoding, face recognition, or Auto Draft before reprocessing."
+        }
+        return nil
     }
 
     func canReprocessMetadata(for job: SyncJob, faceRecognitionRuntimeAvailable: Bool) -> Bool {
@@ -210,7 +237,9 @@ final class MetadataProgrammingCoordinator: ObservableObject {
         case .idle:
             return nil
         case .preflighting:
-            return "Checking which files need reprocessing…"
+            return store.isSyncActive(loadedJobID)
+                ? "Waiting for the active sync to finish before checking files…"
+                : "Checking which files need reprocessing…"
         case .ready(_, _, _, let result):
             let conflicts = result.conflicts.isEmpty
                 ? ""
@@ -219,7 +248,9 @@ final class MetadataProgrammingCoordinator: ObservableObject {
                 + String(result.skipped) + " skipped, " + String(result.failed)
                 + " with errors or incomplete data" + conflicts + "."
         case .running:
-            return "Reprocessing the local destination…"
+            return store.isSyncActive(loadedJobID)
+                ? "Waiting for the active sync to finish before reprocessing…"
+                : "Reprocessing the local destination…"
         case .cancelling:
             return "Stopping reprocessing…"
         case .cancelled:
@@ -232,19 +263,27 @@ final class MetadataProgrammingCoordinator: ObservableObject {
         }
     }
 
-    var reprocessHelp: String {
-        if draft.isEnabled && draft.timestampPolicy == .localArrival {
-            return "Arrival timestamps were not recorded for existing files. Choose source modification or camera capture time."
+    func reprocessHelp(in store: AppStore) -> String {
+        if let reason = reprocessDisabledReason(in: store) {
+            return reason
+        }
+        if let loadedJobID, store.isSyncActive(loadedJobID) {
+            return "A sync is currently running; reprocessing will start automatically as soon as it finishes."
         }
         if !draft.isEnabled {
-            return "Reprocess matching files using the saved geocoding and face recognition choices."
+            return "Reprocess matching files using the saved geocoding, face recognition, and Auto Draft choices."
         }
-        return "Apply the saved schedule and enabled geocoding and face recognition to matching files already in the local destination."
+        return "Apply the saved schedule and enabled geocoding, face recognition, and Auto Draft settings to matching files already in the local destination."
     }
 
     func reprocessConfirmationMessage(in store: AppStore) -> String {
         if let loadedJobID, case .failed(let message) = store.metadataReprocessPhases[loadedJobID] {
             return "Preflight failed: \(message)"
+        }
+        if let loadedJobID,
+           store.metadataReprocessPhases[loadedJobID] == .preflighting,
+           store.isSyncActive(loadedJobID) {
+            return "Waiting for the active sync to finish before checking the local destination…"
         }
         return reprocessConfirmationMessage(for: selectedJob(in: store), preflight: reprocessPreflight(in: store))
     }

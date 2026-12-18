@@ -877,7 +877,7 @@ final class AppStore: ObservableObject {
         filter: MetadataReprocessFilter = .staleOrIncomplete,
         conflictPolicy: MetadataReprocessConflictPolicy = .preserveEditedOutputs
     ) {
-        guard !isSuspendedForExternalWriter, !isJobBusy(jobID) else { return }
+        guard !isSuspendedForExternalWriter, !isMetadataReprocessBlockedByActiveOperation(jobID) else { return }
         metadataReprocessPhases[jobID] = .running
         let task = Task { [weak self] in
             guard let self else { return }
@@ -900,7 +900,7 @@ final class AppStore: ObservableObject {
         scope: MetadataReprocessScope = .all,
         filter: MetadataReprocessFilter = .staleOrIncomplete
     ) -> Bool {
-        guard !isSuspendedForExternalWriter, !isJobBusy(jobID) else { return false }
+        guard !isSuspendedForExternalWriter, !isMetadataReprocessBlockedByActiveOperation(jobID) else { return false }
         metadataReprocessPhases[jobID] = .preflighting
         let task = Task { [weak self] in
             guard let self else { return }
@@ -934,7 +934,17 @@ final class AppStore: ObservableObject {
             || resetTasks[jobID] != nil
     }
 
-    private func isJobResetting(_ jobID: UUID) -> Bool {
+    /// Reprocessing queues behind an active sync tick instead of disabling the UI,
+    /// so only an active Reset Job or another in-flight reprocess/preflight blocks it.
+    func isMetadataReprocessBlockedByActiveOperation(_ jobID: UUID) -> Bool {
+        isJobResetting(jobID) || metadataReprocessTasks[jobID] != nil
+    }
+
+    func isSyncActive(_ jobID: UUID) -> Bool {
+        phases[jobID] == .syncing
+    }
+
+    func isJobResetting(_ jobID: UUID) -> Bool {
         resettingJobs.contains(jobID) || resetTasks[jobID] != nil
     }
 
@@ -1389,11 +1399,18 @@ final class AppStore: ObservableObject {
         filter: MetadataReprocessFilter,
         conflictPolicy: MetadataReprocessConflictPolicy
     ) async {
+        while scheduler.isRunning(jobID) {
+            if Task.isCancelled {
+                metadataReprocessPhases[jobID] = .cancelled
+                return
+            }
+            await scheduler.waitUntilNotRunning(jobID)
+        }
         if Task.isCancelled {
             metadataReprocessPhases[jobID] = .cancelled
             return
         }
-        guard !isSuspendedForExternalWriter, !scheduler.isRunning(jobID),
+        guard !isSuspendedForExternalWriter, !isJobResetting(jobID),
               let savedJob = jobs.first(where: { $0.id == jobID }) else {
             metadataReprocessPhases[jobID] = .idle
             return
@@ -1426,7 +1443,7 @@ final class AppStore: ObservableObject {
             metadataReprocessPhases[jobID] = .cancelled
             return
         }
-        guard scheduler.beginRunning(jobID) else {
+        guard !isSuspendedForExternalWriter, !isJobResetting(jobID), scheduler.beginRunning(jobID) else {
             metadataReprocessPhases[jobID] = .idle
             await syncConcurrencyController.release(leaseID)
             return
@@ -1475,8 +1492,22 @@ final class AppStore: ObservableObject {
         scope: MetadataReprocessScope,
         filter: MetadataReprocessFilter
     ) async {
-        guard !isSuspendedForExternalWriter, !scheduler.isRunning(jobID),
-              let savedJob = jobs.first(where: { $0.id == jobID }) else { return }
+        while scheduler.isRunning(jobID) {
+            if Task.isCancelled {
+                metadataReprocessPhases[jobID] = .idle
+                return
+            }
+            await scheduler.waitUntilNotRunning(jobID)
+        }
+        if Task.isCancelled {
+            metadataReprocessPhases[jobID] = .idle
+            return
+        }
+        guard !isSuspendedForExternalWriter, !isJobResetting(jobID),
+              let savedJob = jobs.first(where: { $0.id == jobID }) else {
+            metadataReprocessPhases[jobID] = .idle
+            return
+        }
         let job: SyncJob
         do {
             job = try savedJob.resolvingServerProfiles(in: serverProfiles)
@@ -1501,8 +1532,9 @@ final class AppStore: ObservableObject {
             metadataReprocessPhases[jobID] = .idle
             return
         }
-        guard scheduler.beginRunning(jobID) else {
+        guard !isSuspendedForExternalWriter, !isJobResetting(jobID), scheduler.beginRunning(jobID) else {
             await syncConcurrencyController.release(leaseID)
+            metadataReprocessPhases[jobID] = .idle
             return
         }
 
@@ -1683,6 +1715,10 @@ extension AppStore: SyncSchedulerDelegate {
     }
 
     func syncSchedulerDidPauseForRecovery(_ jobID: UUID) {
+        objectWillChange.send()
+    }
+
+    func syncSchedulerDidChangeBusyState(_ jobID: UUID?) {
         objectWillChange.send()
     }
 

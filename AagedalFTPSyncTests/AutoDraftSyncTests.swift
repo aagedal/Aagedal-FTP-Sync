@@ -169,6 +169,57 @@ final class AutoDraftSyncTests: XCTestCase {
         XCTAssertEqual(try MetadataWriter.assess(rawChanges, at: rawURL, relativePath: "TA_002.NEF"), .alreadyApplied)
     }
 
+    func testAutoDraftDigestAllowsSafeRedraftingWhilePreservingManualEdits() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftDigest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let jpegURL = root.appendingPathComponent("TA_001.JPG")
+        try writeSolidJPEG(to: jpegURL, r: 40, g: 45, b: 50)
+
+        let firstDraft = ResolvedMetadataChanges(autoDraft: ResolvedAutoDraftChanges(
+            settings: AutoDevelopCameraRawSettings(
+                exposure2012: 0.60,
+                contrast2012: 14,
+                highlights2012: -20
+            ),
+            usesIncrementalWhiteBalance: true,
+            summary: "First draft"
+        ))
+        _ = try MetadataWriter.apply(firstDraft, to: jpegURL, relativePath: "TA_001.JPG")
+        XCTAssertTrue(try MetadataWriter.hasExistingCameraRawDevelopSettings(at: jpegURL, relativePath: "TA_001.JPG"))
+        XCTAssertFalse(try MetadataWriter.hasExternalCameraRawDevelopSettings(at: jpegURL, relativePath: "TA_001.JPG"))
+
+        // Re-drafting an untouched Auto Draft replaces sliders cleanly and clears removed ones.
+        let secondDraft = ResolvedMetadataChanges(autoDraft: ResolvedAutoDraftChanges(
+            settings: AutoDevelopCameraRawSettings(
+                exposure2012: 0.35,
+                shadows2012: 25
+            ),
+            usesIncrementalWhiteBalance: true,
+            summary: "Second draft"
+        ))
+        XCTAssertEqual(try MetadataWriter.assess(secondDraft, at: jpegURL, relativePath: "TA_001.JPG"), .willApply)
+        _ = try MetadataWriter.apply(secondDraft, to: jpegURL, relativePath: "TA_001.JPG")
+        let updatedXMP = try XCTUnwrap(ImageMetadata.read(from: jpegURL).xmp)
+        XCTAssertEqual(updatedXMP.simpleValue(namespace: XMPNamespace.crs, property: "Exposure2012"), "+0.35")
+        XCTAssertEqual(updatedXMP.simpleValue(namespace: XMPNamespace.crs, property: "Shadows2012"), "+25")
+        XCTAssertNil(updatedXMP.simpleValue(namespace: XMPNamespace.crs, property: "Contrast2012"), "Removed slider must not linger after re-draft")
+        XCTAssertNil(updatedXMP.simpleValue(namespace: XMPNamespace.crs, property: "Highlights2012"))
+        XCTAssertTrue(MetadataWriter.isUntouchedAutoDraft(in: updatedXMP))
+
+        // Manual edit in Bridge/ACR/Photo Agent breaks the digest and is preserved on subsequent drafts.
+        var manuallyEdited = try ImageMetadata.read(from: jpegURL)
+        manuallyEdited.xmp?.setValue(.simple("+0.80"), namespace: XMPNamespace.crs, property: "Exposure2012")
+        _ = try manuallyEdited.write(to: jpegURL)
+
+        XCTAssertTrue(try MetadataWriter.hasExternalCameraRawDevelopSettings(at: jpegURL, relativePath: "TA_001.JPG"))
+        XCTAssertEqual(try MetadataWriter.assess(firstDraft, at: jpegURL, relativePath: "TA_001.JPG"), .existingMetadataPreserved)
+        _ = try MetadataWriter.apply(firstDraft, to: jpegURL, relativePath: "TA_001.JPG")
+        let preservedXMP = try XCTUnwrap(ImageMetadata.read(from: jpegURL).xmp)
+        XCTAssertEqual(preservedXMP.simpleValue(namespace: XMPNamespace.crs, property: "Exposure2012"), "+0.80")
+    }
+
     // MARK: - SyncEngine Integration Tests
 
     func testSyncAutoDraftsIncomingPhotosHonorsPerPhotographerOptOutAndPreservesExistingEdits() async throws {
