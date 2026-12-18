@@ -126,6 +126,7 @@ private struct TransferMetadataOutcome: Sendable {
     let movedToProcessed: Bool
     let publishedProcessedPaths: Set<String>
     let publishedDestinationFiles: [String: SyncFile]
+    var publishedAutoEditedFile: SyncFile? = nil
 }
 
 private struct TransferStepFailure: LocalizedError, Sendable {
@@ -454,13 +455,30 @@ struct SyncEngine: Sendable {
             processedDestination = nil
             processedDestinationKind = nil
         }
+        let autoEditedDestination: (any EndpointSession)?
+        if let autoDraft = job.metadataAutoDraft, autoDraft.rendersEditedCopies {
+            switch autoDraft.renderedLocation {
+            case .autoEditedSubfolder:
+                guard let destinationEndpoint = job.destinationEndpoint else {
+                    throw AppError.invalidConfiguration("Auto Edited output requires a one-way job with a local destination.")
+                }
+                autoEditedDestination = try sessionFactory(destinationEndpoint, nil, .autoEdited)
+            case .customFolder:
+                guard let renderedFolder = autoDraft.renderedFolder else {
+                    throw AppError.invalidConfiguration(MetadataAutoDraftSettingsError.requiresRenderedFolder.localizedDescription)
+                }
+                autoEditedDestination = try sessionFactory(renderedFolder, nil, nil)
+            }
+        } else {
+            autoEditedDestination = nil
+        }
         let earlyTransferState = EarlyTransferState()
         do {
             // A retained transaction can leave an original absent or a partial
             // output visible. Admit every local root before starting any listing
             // task: completed-directory delivery can publish during listing.
             // Use the raw sessions so naming wrappers cannot hide local recovery.
-            for session in [rawLeft, rawRight] + [processedDestination].compactMap({ $0 }) {
+            for session in [rawLeft, rawRight] + [processedDestination, autoEditedDestination].compactMap({ $0 }) {
                 try (session as? LocalEndpointSession)?.validateMetadataRecoveryIsResolved()
             }
             let processedListingTask = Task {
@@ -471,6 +489,12 @@ struct SyncEngine: Sendable {
                     runID: runID,
                     jobID: job.id
                 )
+            }
+            let autoEditedListingTask = Task {
+                if let autoEditedDestination {
+                    return try await autoEditedDestination.listFiles(includeSubdirectories: true)
+                }
+                return [String: SyncFile]()
             }
             let includeSubdirectories = !job.filter.ignoresSubfolders
             let leftListingTask: Task<[String: SyncFile], any Error>
@@ -568,33 +592,44 @@ struct SyncEngine: Sendable {
                     )
                 }
             }
-            let leftFiles: [String: SyncFile]
-            let rightFiles: [String: SyncFile]
+            let rawLeftFiles: [String: SyncFile]
+            let rawRightFiles: [String: SyncFile]
             let processedFiles: [String: SyncFile]
+            let autoEditedFiles: [String: SyncFile]
             do {
-                (leftFiles, rightFiles, processedFiles) = try await withTaskCancellationHandler {
+                (rawLeftFiles, rawRightFiles, processedFiles, autoEditedFiles) = try await withTaskCancellationHandler {
                     try Task.checkCancellation()
                     return try await (
                         leftListingTask.value,
                         rightListingTask.value,
-                        processedListingTask.value
+                        processedListingTask.value,
+                        autoEditedListingTask.value
                     )
                 } onCancel: {
                     leftListingTask.cancel()
                     rightListingTask.cancel()
                     processedListingTask.cancel()
+                    autoEditedListingTask.cancel()
                 }
             } catch {
                 leftListingTask.cancel()
                 rightListingTask.cancel()
                 processedListingTask.cancel()
+                autoEditedListingTask.cancel()
                 // Cancellation is cooperative. Drain every task before closing
                 // its session or releasing the job's concurrency lease.
                 _ = await leftListingTask.result
                 _ = await rightListingTask.result
                 _ = await processedListingTask.result
+                _ = await autoEditedListingTask.result
                 throw error
             }
+            let leftFiles = job.direction == .rightToLeft
+                ? filteringAutoEditedSubfolder(rawLeftFiles, job: job)
+                : rawLeftFiles
+            let rightFiles = job.direction == .leftToRight
+                ? filteringAutoEditedSubfolder(rawRightFiles, job: job)
+                : rawRightFiles
             try validateLocalDestinationPaths(job: job, leftFiles: leftFiles, rightFiles: rightFiles)
             switch job.direction {
             case .leftToRight:
@@ -627,6 +662,8 @@ struct SyncEngine: Sendable {
                     files: rightFiles,
                     processedDestination: processedDestination,
                     processedFiles: processedFiles,
+                    autoEditedDestination: autoEditedDestination,
+                    autoEditedFiles: autoEditedFiles,
                     job: job,
                     knownPhotographers: knownPhotographers,
                     runID: runID,
@@ -642,6 +679,8 @@ struct SyncEngine: Sendable {
                     files: leftFiles,
                     processedDestination: processedDestination,
                     processedFiles: processedFiles,
+                    autoEditedDestination: autoEditedDestination,
+                    autoEditedFiles: autoEditedFiles,
                     job: job,
                     knownPhotographers: knownPhotographers,
                     runID: runID,
@@ -712,6 +751,7 @@ struct SyncEngine: Sendable {
             await left.close()
             await right.close()
             await processedDestination?.close()
+            await autoEditedDestination?.close()
             return completedResult
         } catch is CancellationError {
             let earlySnapshot = await earlyTransferState.snapshot()
@@ -719,6 +759,7 @@ struct SyncEngine: Sendable {
             await left.close()
             await right.close()
             await processedDestination?.close()
+            await autoEditedDestination?.close()
             throw CancellationError()
         } catch let failure as SyncRunFailure {
             let earlySnapshot = await earlyTransferState.snapshot()
@@ -732,6 +773,7 @@ struct SyncEngine: Sendable {
             await left.close()
             await right.close()
             await processedDestination?.close()
+            await autoEditedDestination?.close()
             if let persistenceError {
                 throw SyncRunFailure(
                     failureDescription: failure.failureDescription
@@ -754,6 +796,7 @@ struct SyncEngine: Sendable {
             await left.close()
             await right.close()
             await processedDestination?.close()
+            await autoEditedDestination?.close()
             if earlyResult.hasActivity {
                 if let persistenceError {
                     throw SyncRunFailure(
@@ -932,9 +975,26 @@ struct SyncEngine: Sendable {
             destinationEndpoint, job.usesManagedFolderStructure ? .syncedFiles : nil
         )
         try destination.validateMetadataRecoveryIsResolved()
-        let destinationFiles = try await destination.listFiles(
+        let autoEditedDestination: LocalEndpointSession?
+        if let autoDraft = job.metadataAutoDraft, autoDraft.rendersEditedCopies {
+            switch autoDraft.renderedLocation {
+            case .autoEditedSubfolder:
+                autoEditedDestination = try localReprocessSessionFactory(destinationEndpoint, .autoEdited)
+            case .customFolder:
+                guard let renderedFolder = autoDraft.renderedFolder else {
+                    throw AppError.invalidConfiguration(MetadataAutoDraftSettingsError.requiresRenderedFolder.localizedDescription)
+                }
+                autoEditedDestination = try localReprocessSessionFactory(renderedFolder, nil)
+            }
+            try autoEditedDestination?.validateMetadataRecoveryIsResolved()
+        } else {
+            autoEditedDestination = nil
+        }
+        let rawDestinationFiles = try await destination.listFiles(
             includeSubdirectories: !job.filter.ignoresSubfolders
         )
+        let destinationFiles = filteringAutoEditedSubfolder(rawDestinationFiles, job: job)
+        var autoEditedFiles = try await autoEditedDestination?.listFiles(includeSubdirectories: true) ?? [:]
         // Reprocessing never contacts the source: times and source evidence come
         // from what was recorded at download, plus the local files themselves.
         let files = destinationFiles.values
@@ -999,6 +1059,7 @@ struct SyncEngine: Sendable {
         var conflictOutputRevisions: [String: String] = [:]
         var metadataReport = MetadataRunReport.empty
         let runID = UUID()
+        let allCandidatePaths = files.map(\.relativePath)
 
         do {
         for file in files {
@@ -1181,7 +1242,15 @@ struct SyncEngine: Sendable {
                 continue
             }
             try Task.checkCancellation()
+            let renderedRelativePath = processing.autoDraftRenderPlan != nil
+                ? AutoDevelopImageRenderer.renderedRelativePath(
+                    for: file.relativePath,
+                    allCandidatePaths: allCandidatePaths
+                )
+                : nil
+            let renderedOutputPresent = renderedRelativePath.map { autoEditedFiles[$0] != nil } ?? true
             if filter == .staleOrIncomplete,
+               renderedOutputPresent,
                let previousFingerprint,
                let currentFingerprint = try makeProcessingFingerprint(
                     sourceFile: sourceEvidence, sourceSidecar: sourceSidecarEvidence,
@@ -1211,7 +1280,8 @@ struct SyncEngine: Sendable {
                 || job.metadataGeocoding?.isEnabled == true
                 || job.metadataFaceRecognition != nil
                 || fileAutoDraftApplies
-            if activated && !processing.hasProposedChanges {
+            let needsRenderOnly = processing.autoDraftRenderPlan != nil
+            if activated && !processing.hasProposedChanges && !needsRenderOnly {
                 guard processing.resolutionComplete else {
                     failed += 1
                     metadataReport.append(MetadataAuditEntry(runID: runID, jobID: job.id, operation: .reprocess,
@@ -1268,11 +1338,16 @@ struct SyncEngine: Sendable {
                 }
                 continue
             }
-            if let assessment = try? MetadataWriter.assess(
+            var shouldWriteMetadata = processing.hasProposedChanges
+            if shouldWriteMetadata,
+               let assessment = try? MetadataWriter.assess(
                 processing.changes,
                 at: temporaryURL,
                 relativePath: file.relativePath
             ), assessment != .willApply {
+                if needsRenderOnly {
+                    shouldWriteMetadata = false
+                } else {
                 guard processing.resolutionComplete else {
                     failed += 1
                     metadataReport.append(MetadataAuditEntry(
@@ -1338,57 +1413,60 @@ struct SyncEngine: Sendable {
                         recognitionEvidence: processing.recognitionEvidence))
                 }
                 continue
+                }
             }
 
-            let writeResult: MetadataWriter.WriteResult
+            var writeResult: MetadataWriter.WriteResult?
             var immutableOriginals: [EndpointFileImport] = []
             defer { for original in immutableOriginals { try? FileManager.default.removeItem(at: original.localURL) } }
-            do {
-                // Literal and activated templates share the same edit protection.
-                let originalURL = try makeTemporaryURL(for: file)
-                try FileManager.default.copyItem(at: temporaryURL, to: originalURL)
-                immutableOriginals.append(EndpointFileImport(localURL: originalURL, file: file))
-                if MetadataWriter.usesXMPSidecar(for: file.relativePath),
-                   let sidecar = destinationFiles[MetadataWriter.sidecarRelativePath(for: file.relativePath)] {
-                    let snapshot = try makeTemporaryURL(for: sidecar)
-                    try FileManager.default.copyItem(at: temporarySidecarURL, to: snapshot)
-                    immutableOriginals.append(EndpointFileImport(localURL: snapshot, file: sidecar))
+            if shouldWriteMetadata {
+                do {
+                    // Literal and activated templates share the same edit protection.
+                    let originalURL = try makeTemporaryURL(for: file)
+                    try FileManager.default.copyItem(at: temporaryURL, to: originalURL)
+                    immutableOriginals.append(EndpointFileImport(localURL: originalURL, file: file))
+                    if MetadataWriter.usesXMPSidecar(for: file.relativePath),
+                       let sidecar = destinationFiles[MetadataWriter.sidecarRelativePath(for: file.relativePath)] {
+                        let snapshot = try makeTemporaryURL(for: sidecar)
+                        try FileManager.default.copyItem(at: temporarySidecarURL, to: snapshot)
+                        immutableOriginals.append(EndpointFileImport(localURL: snapshot, file: sidecar))
+                    }
+                    writeResult = try MetadataWriter.apply(
+                        processing.changes,
+                        to: temporaryURL,
+                        relativePath: file.relativePath
+                    )
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    failed += 1
+                    metadataReport.append(MetadataAuditEntry(
+                        runID: runID,
+                        jobID: job.id,
+                        operation: .reprocess,
+                        relativePath: file.relativePath,
+                        status: .failed,
+                        timestampPolicy: automation?.timestampPolicy ?? .sourceModification,
+                        scheduledAt: scheduledAt,
+                        assignment: assignment,
+                        detail: error.localizedDescription,
+                        processingEvidence: MetadataProcessingAuditEvidence(result: processing),
+                        recognitionEvidence: processing.recognitionEvidence
+                    ))
+                    continue
                 }
-                writeResult = try MetadataWriter.apply(
-                    processing.changes,
-                    to: temporaryURL,
-                    relativePath: file.relativePath
-                )
-            } catch is CancellationError { throw CancellationError() }
-            catch {
-                failed += 1
-                metadataReport.append(MetadataAuditEntry(
-                    runID: runID,
-                    jobID: job.id,
-                    operation: .reprocess,
-                    relativePath: file.relativePath,
-                    status: .failed,
-                    timestampPolicy: automation?.timestampPolicy ?? .sourceModification,
-                    scheduledAt: scheduledAt,
-                    assignment: assignment,
-                    detail: error.localizedDescription,
-                    processingEvidence: MetadataProcessingAuditEvidence(result: processing),
-                    recognitionEvidence: processing.recognitionEvidence
-                ))
-                continue
             }
 
             // Hash before publication: a provenance failure must not leave a
             // changed destination without a receipt describing the exact output.
             let processingFingerprint: MetadataProcessingFingerprint?
+            let outputSidecarURL: URL?
+            switch writeResult {
+            case .sidecar(let localURL, _, _):
+                outputSidecarURL = localURL
+            case .embedded, .none:
+                outputSidecarURL = existingOutputSidecarURL
+            }
             do {
-                let outputSidecarURL: URL?
-                switch writeResult {
-                case .embedded:
-                    outputSidecarURL = existingOutputSidecarURL
-                case .sidecar(let localURL, _, _):
-                    outputSidecarURL = localURL
-                }
                 processingFingerprint = try makeProcessingFingerprint(
                     sourceFile: sourceEvidence, sourceSidecar: sourceSidecarEvidence,
                     assignment: assignment, geocoding: job.metadataGeocoding,
@@ -1431,7 +1509,7 @@ struct SyncEngine: Sendable {
                         timestampPolicy: automation?.timestampPolicy ?? .sourceModification,
                         scheduledAt: scheduledAt,
                         assignment: assignment,
-                        swiftExifWarnings: writeResult.warnings,
+                        swiftExifWarnings: writeResult?.warnings ?? [],
                         detail: processing.resolutionComplete
                             ? "Preflight found metadata changes ready to apply."
                             : "Preflight found partial changes with unresolved metadata.",
@@ -1441,28 +1519,49 @@ struct SyncEngine: Sendable {
                     ))
                     continue
                 }
-                switch writeResult {
-                case .embedded(let rewrittenSize, _):
-                    let output = EndpointFileImport(localURL: temporaryURL, file: SyncFile(relativePath: file.relativePath,
-                        size: rewrittenSize, modifiedAt: file.modifiedAt))
-                    try await destination.importFilesTransactionallyMatching([output], replacing: immutableOriginals,
-                        preserveDate: true, verifySize: true)
-                    try await downloadManifestRepository.record(
-                        relativePaths: [file.relativePath],
-                        jobID: job.id,
-                        destinationEndpoint: destinationEndpoint
+                if let writeResult {
+                    switch writeResult {
+                    case .embedded(let rewrittenSize, _):
+                        let output = EndpointFileImport(localURL: temporaryURL, file: SyncFile(relativePath: file.relativePath,
+                            size: rewrittenSize, modifiedAt: file.modifiedAt))
+                        try await destination.importFilesTransactionallyMatching([output], replacing: immutableOriginals,
+                            preserveDate: true, verifySize: true)
+                        try await downloadManifestRepository.record(
+                            relativePaths: [file.relativePath],
+                            jobID: job.id,
+                            destinationEndpoint: destinationEndpoint
+                        )
+                    case .sidecar(let localURL, let sidecarSize, _):
+                        let sidecarPath = MetadataWriter.sidecarRelativePath(for: file.relativePath)
+                        let output = EndpointFileImport(localURL: localURL, file: SyncFile(relativePath: sidecarPath,
+                            size: sidecarSize, modifiedAt: file.modifiedAt))
+                        try await destination.importFilesTransactionallyMatching([output], replacing: immutableOriginals,
+                            preserveDate: true, verifySize: true)
+                        try await downloadManifestRepository.record(
+                            relativePaths: [sidecarPath],
+                            jobID: job.id,
+                            destinationEndpoint: destinationEndpoint
+                        )
+                    }
+                }
+                if let renderPlan = processing.autoDraftRenderPlan,
+                   let effectiveAutoDraft,
+                   let autoEditedDestination,
+                   let renderedRelativePath {
+                    let publishedRendered = try await renderAndPublishAutoEditedCopy(
+                        sourceImageURL: temporaryURL,
+                        metadataSourceURL: temporaryURL,
+                        sidecarURL: outputSidecarURL,
+                        relativePath: file.relativePath,
+                        renderedRelativePath: renderedRelativePath,
+                        modifiedAt: file.modifiedAt,
+                        draft: renderPlan,
+                        settings: effectiveAutoDraft,
+                        to: autoEditedDestination,
+                        existingFiles: autoEditedFiles,
+                        preserveDate: job.preserveModificationDates
                     )
-                case .sidecar(let localURL, let sidecarSize, _):
-                    let sidecarPath = MetadataWriter.sidecarRelativePath(for: file.relativePath)
-                    let output = EndpointFileImport(localURL: localURL, file: SyncFile(relativePath: sidecarPath,
-                        size: sidecarSize, modifiedAt: file.modifiedAt))
-                    try await destination.importFilesTransactionallyMatching([output], replacing: immutableOriginals,
-                        preserveDate: true, verifySize: true)
-                    try await downloadManifestRepository.record(
-                        relativePaths: [sidecarPath],
-                        jobID: job.id,
-                        destinationEndpoint: destinationEndpoint
-                    )
+                    autoEditedFiles[publishedRendered.relativePath] = publishedRendered
                 }
             } catch is CancellationError { throw CancellationError() }
             catch {
@@ -1484,7 +1583,7 @@ struct SyncEngine: Sendable {
                 timestampPolicy: automation?.timestampPolicy ?? .sourceModification,
                 scheduledAt: scheduledAt,
                 assignment: assignment,
-                swiftExifWarnings: writeResult.warnings,
+                swiftExifWarnings: writeResult?.warnings ?? [],
                 detail: processing.resolutionComplete ? processing.autoDraftNote : "Partial metadata was applied; unresolved fields were preserved.",
                 processingEvidence: MetadataProcessingAuditEvidence(result: processing),
                 processingFingerprint: processingFingerprint,
@@ -1542,6 +1641,22 @@ struct SyncEngine: Sendable {
         )
     }
 
+    private func filteringAutoEditedSubfolder(
+        _ files: [String: SyncFile],
+        job: SyncJob
+    ) -> [String: SyncFile] {
+        guard job.usesAutoEditedSubfolder && !job.usesManagedFolderStructure else {
+            return files
+        }
+        let managedName = ManagedOutputFolder.autoEdited.directoryName
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+        return files.filter { path, _ in
+            guard let first = path.split(separator: "/", maxSplits: 1).first else { return true }
+            return String(first).precomposedStringWithCanonicalMapping.lowercased() != managedName
+        }
+    }
+
     private func validateLocalDestinationPaths(
         job: SyncJob,
         leftFiles: [String: SyncFile],
@@ -1557,6 +1672,21 @@ struct SyncEngine: Sendable {
             paths = Set(leftFiles.keys).union(rightFiles.keys)
         default:
             return
+        }
+
+        if job.usesAutoEditedSubfolder && !job.usesManagedFolderStructure {
+            let sourceKeys: [String] = job.direction == .leftToRight ? Array(leftFiles.keys) : Array(rightFiles.keys)
+            let reserved = ManagedOutputFolder.autoEdited.directoryName
+                .precomposedStringWithCanonicalMapping
+                .lowercased()
+            if let conflicting = sourceKeys.first(where: { path in
+                guard let first = path.split(separator: "/", maxSplits: 1).first else { return false }
+                return String(first).precomposedStringWithCanonicalMapping.lowercased() == reserved
+            }) {
+                throw AppError.transferFailed(
+                    "The source path \(conflicting) conflicts with the managed “\(ManagedOutputFolder.autoEdited.directoryName)” sub-folder. Choose a custom Auto Edited folder or rename the source item."
+                )
+            }
         }
 
         if let collision = PathSafety.localPathCollision(in: Array(paths)) {
@@ -1688,7 +1818,9 @@ struct SyncEngine: Sendable {
     }
 
     private func supportsEarlyDelivery(job: SyncJob, source: any EndpointSession) -> Bool {
-        guard !job.movesProcessedFiles, !Self.usesVoiceMemos(job.metadataAutomation),
+        guard !job.movesProcessedFiles,
+              !(job.metadataAutoDraft?.rendersEditedCopies == true),
+              !Self.usesVoiceMemos(job.metadataAutomation),
               source.supportsCompletedDirectoryListings else { return false }
         switch job.direction {
         case .leftToRight:
@@ -1860,6 +1992,8 @@ struct SyncEngine: Sendable {
         files destinationFiles: [String: SyncFile],
         processedDestination: (any EndpointSession)?,
         processedFiles: [String: SyncFile],
+        autoEditedDestination: (any EndpointSession)? = nil,
+        autoEditedFiles: [String: SyncFile] = [:],
         job: SyncJob,
         knownPhotographers: [PhotographerProfile] = [],
         runID: UUID,
@@ -1906,11 +2040,11 @@ struct SyncEngine: Sendable {
             let willRewriteMetadata = (job.metadataAutomation?
                 .matchesPhotographer(relativePath: file.relativePath) == true
                 || MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: job.metadataGeocoding)
-                || MetadataProcessingServices.autoDraftApplies(
+                || ((job.metadataAutoDraft?.writesXMP == true) && MetadataProcessingServices.autoDraftApplies(
                     to: file.relativePath,
                     settings: job.metadataAutoDraft,
                     matchedPhotographer: matchedPhotographer
-                ))
+                )))
                 && !MetadataWriter.usesXMPSidecar(for: file.relativePath)
             let destinationFile = effectiveDestinationFiles[file.relativePath]
             let sourceSidecar = MetadataWriter.usesXMPSidecar(for: file.relativePath)
@@ -2037,6 +2171,8 @@ struct SyncEngine: Sendable {
         var transferred = earlySnapshot.result.transferred
         var processed = earlySnapshot.result.processed
         var occupiedProcessedPaths = Set(processedFiles.keys)
+        var currentAutoEditedFiles = autoEditedFiles
+        let allBatchPhotoPaths = candidates.map(\.relativePath)
         var metadataReport = MetadataRunReport(entries: earlySnapshot.result.metadataReport.entries.filter {
             !changedEarlyPaths.contains($0.relativePath)
         })
@@ -2089,6 +2225,12 @@ struct SyncEngine: Sendable {
                     for: file.relativePath,
                     knownPhotographers: knownPhotographers
                 )
+                let renderedRelativePath = autoEditedDestination != nil
+                    ? AutoDevelopImageRenderer.renderedRelativePath(
+                        for: file.relativePath,
+                        allCandidatePaths: allBatchPhotoPaths
+                    )
+                    : nil
                 outcome = try await transfer(
                     file,
                     from: source,
@@ -2097,6 +2239,9 @@ struct SyncEngine: Sendable {
                     processedDestination: processedDestination,
                     occupiedProcessedPaths: occupiedProcessedPaths,
                     existingProcessedFiles: processedFiles,
+                    autoEditedDestination: autoEditedDestination,
+                    existingAutoEditedFiles: currentAutoEditedFiles,
+                    renderedRelativePath: renderedRelativePath,
                     preserveDate: job.preserveModificationDates,
                     verifySize: job.verifyFileSizes,
                     metadataAutomation: job.metadataAutomation,
@@ -2181,6 +2326,9 @@ struct SyncEngine: Sendable {
             }
             if outcome.movedToProcessed { processed += 1 }
             occupiedProcessedPaths.formUnion(outcome.publishedProcessedPaths)
+            if let rendered = outcome.publishedAutoEditedFile {
+                currentAutoEditedFiles[rendered.relativePath] = rendered
+            }
             if earlySnapshot.signatures[file.relativePath] == nil {
                 transferred += 1
             }
@@ -2588,6 +2736,9 @@ struct SyncEngine: Sendable {
         processedDestination: (any EndpointSession)?,
         occupiedProcessedPaths: Set<String>,
         existingProcessedFiles: [String: SyncFile],
+        autoEditedDestination: (any EndpointSession)? = nil,
+        existingAutoEditedFiles: [String: SyncFile] = [:],
+        renderedRelativePath: String? = nil,
         preserveDate: Bool,
         verifySize: Bool,
         metadataAutomation: MetadataAutomation?,
@@ -2702,6 +2853,7 @@ struct SyncEngine: Sendable {
         var sidecarImport: (url: URL, file: SyncFile)?
         var auditEntry: MetadataAuditEntry?
         var embeddedMetadataApplied = false
+        var capturedProcessingResult: MetadataProcessingResult?
         let fileAutoDraftApplies = MetadataProcessingServices.autoDraftApplies(
             to: file.relativePath,
             settings: metadataAutoDraft,
@@ -2735,6 +2887,7 @@ struct SyncEngine: Sendable {
                     fileURL: temporaryURL, relativePath: file.relativePath,
                     processingDate: processingDate, processingTimeZone: effectiveProcessingTimeZone)
                 processingResult = processing
+                capturedProcessingResult = processing
                 if !processing.hasProposedChanges {
                     importedFile = file
                     if let sourceSidecar { sidecarImport = (temporarySidecarURL, sourceSidecar) }
@@ -2931,6 +3084,63 @@ struct SyncEngine: Sendable {
             ))
             throw error
         }
+        var publishedAutoEditedFile: SyncFile? = nil
+        if let renderPlan = capturedProcessingResult?.autoDraftRenderPlan,
+           let effectiveAutoDraft,
+           let autoEditedDestination,
+           let renderedRelativePath,
+           auditEntry?.status != .failed,
+           auditEntry?.processingEvidence?.resolutionComplete != false {
+            do {
+                let published = try await renderAndPublishAutoEditedCopy(
+                    sourceImageURL: importedURL,
+                    metadataSourceURL: importedURL,
+                    sidecarURL: sidecarImport?.url,
+                    relativePath: file.relativePath,
+                    renderedRelativePath: renderedRelativePath,
+                    modifiedAt: file.modifiedAt,
+                    draft: renderPlan,
+                    settings: effectiveAutoDraft,
+                    to: autoEditedDestination,
+                    existingFiles: existingAutoEditedFiles,
+                    preserveDate: preserveDate
+                )
+                publishedAutoEditedFile = published
+                if let existingAudit = auditEntry, existingAudit.status == .skipped {
+                    auditEntry = MetadataAuditEntry(
+                        runID: existingAudit.runID,
+                        jobID: existingAudit.jobID,
+                        operation: existingAudit.operation,
+                        relativePath: existingAudit.relativePath,
+                        status: .applied,
+                        timestampPolicy: existingAudit.timestampPolicy,
+                        scheduledAt: existingAudit.scheduledAt,
+                        assignment: metadataAssignment,
+                        swiftExifWarnings: existingAudit.swiftExifWarnings,
+                        detail: capturedProcessingResult?.autoDraftNote ?? existingAudit.detail,
+                        processingEvidence: existingAudit.processingEvidence,
+                        processingFingerprint: existingAudit.processingFingerprint,
+                        recognitionEvidence: existingAudit.recognitionEvidence
+                    )
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw TransferStepFailure(
+                    error,
+                    outcome: TransferMetadataOutcome(
+                        auditEntry: auditEntry,
+                        embeddedMetadataApplied: embeddedMetadataApplied,
+                        movedToProcessed: false,
+                        publishedProcessedPaths: [],
+                        publishedDestinationFiles: Dictionary(
+                            uniqueKeysWithValues: destinationImports.map { ($0.file.relativePath, $0.file) }
+                        ),
+                        publishedAutoEditedFile: publishedAutoEditedFile
+                    )
+                )
+            }
+        }
         var movedToProcessed = false
         var publishedProcessedPaths = Set<String>()
         if auditEntry?.status == .applied,
@@ -3011,7 +3221,8 @@ struct SyncEngine: Sendable {
                         publishedProcessedPaths: publishedProcessedPaths,
                         publishedDestinationFiles: Dictionary(
                             uniqueKeysWithValues: destinationImports.map { ($0.file.relativePath, $0.file) }
-                        )
+                        ),
+                        publishedAutoEditedFile: publishedAutoEditedFile
                     )
                 )
             }
@@ -3023,8 +3234,54 @@ struct SyncEngine: Sendable {
             publishedProcessedPaths: publishedProcessedPaths,
             publishedDestinationFiles: Dictionary(
                 uniqueKeysWithValues: destinationImports.map { ($0.file.relativePath, $0.file) }
-            )
+            ),
+            publishedAutoEditedFile: publishedAutoEditedFile
         )
+    }
+
+    private func renderAndPublishAutoEditedCopy(
+        sourceImageURL: URL,
+        metadataSourceURL: URL,
+        sidecarURL: URL?,
+        relativePath: String,
+        renderedRelativePath: String,
+        modifiedAt: Date,
+        draft: ResolvedAutoDraftChanges,
+        settings: MetadataAutoDraftSettings,
+        to destination: any EndpointSession,
+        existingFiles: [String: SyncFile],
+        preserveDate: Bool
+    ) async throws -> SyncFile {
+        let temporaryDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AagedalFTPSync", isDirectory: true)
+        try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+        let temporaryRenderedURL = temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("jpg")
+        defer { try? FileManager.default.removeItem(at: temporaryRenderedURL) }
+
+        let request = AutoDraftRenderRequest(
+            sourceImageURL: sourceImageURL,
+            metadataSourceURL: metadataSourceURL,
+            sidecarURL: sidecarURL,
+            relativePath: relativePath,
+            draft: draft,
+            settings: settings,
+            destinationURL: temporaryRenderedURL
+        )
+        let renderedSize = try await metadataServices.renderAutoDraft(request)
+        let renderedFile = SyncFile(
+            relativePath: renderedRelativePath,
+            size: renderedSize,
+            modifiedAt: modifiedAt
+        )
+        try await destination.importFilesTransactionally(
+            [EndpointFileImport(localURL: temporaryRenderedURL, file: renderedFile)],
+            replacing: existingFiles,
+            preserveDate: preserveDate,
+            verifySize: true
+        )
+        return renderedFile
     }
 
     private func processedCopy(
@@ -3202,7 +3459,8 @@ struct SyncEngine: Sendable {
             automation: automation,
             knownPhotographers: knownPhotographers
         )
-        if MetadataProcessingServices.autoDraftApplies(
+        if autoDraft?.writesXMP == true,
+           MetadataProcessingServices.autoDraftApplies(
             to: file.relativePath,
             settings: autoDraft,
             matchedPhotographer: matched

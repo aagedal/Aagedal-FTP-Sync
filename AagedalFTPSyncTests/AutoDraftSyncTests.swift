@@ -542,6 +542,473 @@ final class AutoDraftSyncTests: XCTestCase {
         }
     }
 
+    // MARK: - Updated Auto Draft Algorithm Tests
+
+    func testUpdatedAlgorithmVectorscopeSkinTintRefinement() {
+        let width = 32
+        let height = 32
+        var scenePixels: [SIMD3<Float>] = []
+        scenePixels.reserveCapacity(width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                let t = Float(x + y) / Float(width + height - 2)
+                let v = 0.03 + t * 0.45
+                scenePixels.append(SIMD3<Float>(v, v, v))
+            }
+        }
+
+        // Greenish-cast skin tone (excess green pulls Cb/Cr toward yellow-green below the skin vectorscope line)
+        let greenishSkin = [SIMD3<Float>](repeating: SIMD3<Float>(0.34, 0.28, 0.16), count: 80)
+        let balancedSkin = [SIMD3<Float>](repeating: SIMD3<Float>(0.36, 0.21, 0.14), count: 80)
+
+        let greenSample = AutoDevelopAnalysisSample(
+            width: width,
+            height: height,
+            linearPixels: scenePixels,
+            faceSkinPixels: greenishSkin,
+            detectedFaceCount: 1,
+            primaryFaceCount: 1,
+            context: AutoDevelopSourceContext(usesIncrementalWhiteBalance: true)
+        )
+        let balancedSample = AutoDevelopAnalysisSample(
+            width: width,
+            height: height,
+            linearPixels: scenePixels,
+            faceSkinPixels: balancedSkin,
+            detectedFaceCount: 1,
+            primaryFaceCount: 1,
+            context: AutoDevelopSourceContext(usesIncrementalWhiteBalance: true)
+        )
+
+        let greenResult = AutoDevelopDraftService().solve(from: greenSample, options: .whiteBalanceOnly)
+        let balancedResult = AutoDevelopDraftService().solve(from: balancedSample, options: .whiteBalanceOnly)
+
+        let greenTint = greenResult.settings.incrementalTint ?? 0
+        let balancedTint = balancedResult.settings.incrementalTint ?? 0
+        XCTAssertGreaterThan(greenTint, 0, "Green-shifted skin should receive positive magenta Tint correction")
+        XCTAssertGreaterThan(greenTint, balancedTint, "Green-shifted skin should receive more magenta Tint than balanced skin")
+    }
+
+    func testUpdatedAlgorithmExpandedBlacksAndContrastRecovery() {
+        let width = 32
+        let height = 32
+        // Hazy / milky-blacks scene with compressed mid-tone contrast
+        var pixels: [SIMD3<Float>] = []
+        pixels.reserveCapacity(width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                let t = Float(x + y) / Float(width + height - 2)
+                // Black floor elevated around 0.08 linear (~32% sRGB) with narrow range
+                let v = 0.08 + t * 0.22
+                pixels.append(SIMD3<Float>(v, v, v))
+            }
+        }
+        let sample = AutoDevelopAnalysisSample(
+            width: width,
+            height: height,
+            linearPixels: pixels,
+            context: AutoDevelopSourceContext(usesIncrementalWhiteBalance: true)
+        )
+        let result = AutoDevelopDraftService().solve(from: sample, options: .toneOnly)
+        XCTAssertLessThan(result.settings.blacks2012 ?? 0, -10, "Hazy black floor should leverage expanded Blacks range below -10")
+        XCTAssertGreaterThan(result.settings.contrast2012 ?? 0, 0, "Low-contrast hazy scene should receive positive Contrast recovery")
+    }
+
+    // MARK: - Photo Agent Metal Renderer Tests
+
+    func testPhotoAgentMetalRendererProducesBrighterJPEGWithBakedMetadataAndRespectsMaxLongEdge() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftRender-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceURL = root.appendingPathComponent("TA_001.JPG")
+        try writeDarkGradientJPEG(to: sourceURL, width: 320, height: 200)
+
+        // Stamp IPTC metadata + live Auto Draft digest on source to verify metadata preservation & cleanup
+        var sourceMeta = try ImageMetadata.read(from: sourceURL)
+        try sourceMeta.iptc.setValue("Press photo test caption", for: .captionAbstract)
+        try sourceMeta.iptc.setValue("Truls Aagedal", for: .byline)
+        var sourceXMP = sourceMeta.xmp ?? XMPData()
+        sourceXMP.setValue(.simple("stale-digest"), namespace: MetadataWriter.autoDraftNamespace, property: "DraftDigest")
+        sourceMeta.xmp = sourceXMP
+        _ = try sourceMeta.write(to: sourceURL)
+
+        let draft = ResolvedAutoDraftChanges(
+            settings: AutoDevelopCameraRawSettings(
+                whiteBalance: "Custom",
+                incrementalTemperature: 6,
+                incrementalTint: 2,
+                exposure2012: 1.50,
+                contrast2012: 10,
+                saturation: 5
+            ),
+            usesIncrementalWhiteBalance: true,
+            summary: "Auto draft (scene tone, 2–92%)"
+        )
+
+        let resizedURL = root.appendingPathComponent("TA_001_resized.jpg")
+        let settingsResized = MetadataAutoDraftSettings(
+            mode: .fast,
+            outputMode: .xmpAndRendered,
+            renderedLocation: .autoEditedSubfolder,
+            jpegQuality: 92,
+            maxLongEdge: 160
+        )
+        let bytesWritten = try await AutoDevelopImageRenderer.shared.renderJPEG(
+            AutoDraftRenderRequest(
+                sourceImageURL: sourceURL,
+                metadataSourceURL: sourceURL,
+                sidecarURL: nil,
+                relativePath: "TA_001.JPG",
+                draft: draft,
+                settings: settingsResized,
+                destinationURL: resizedURL
+            )
+        )
+        XCTAssertGreaterThan(bytesWritten, 0)
+
+        let metalActive = await AutoDevelopImageRenderer.shared.isMetalPipelineActive
+        XCTAssertTrue(metalActive, "Photo Agent Metal compute shader should compile and load")
+
+        let sourceStats = try readJPEGDimensionsAndMeanLuma(at: sourceURL)
+        let renderedStats = try readJPEGDimensionsAndMeanLuma(at: resizedURL)
+        XCTAssertEqual(renderedStats.width, 160)
+        XCTAssertEqual(renderedStats.height, 100)
+        XCTAssertGreaterThan(renderedStats.meanLuma, sourceStats.meanLuma + 15.0, "Positive +1.50 EV render should visibly brighten output pixels")
+
+        let renderedMeta = try ImageMetadata.read(from: resizedURL)
+        XCTAssertEqual(renderedMeta.iptc.caption, "Press photo test caption")
+        XCTAssertEqual(renderedMeta.iptc.byline, "Truls Aagedal")
+        XCTAssertEqual(renderedMeta.exif?.orientation, 1)
+        let renderedXMP = try XCTUnwrap(renderedMeta.xmp)
+        XCTAssertEqual(renderedXMP.simpleValue(namespace: XMPNamespace.crs, property: "HasSettings"), "True")
+        XCTAssertEqual(renderedXMP.simpleValue(namespace: XMPNamespace.crs, property: "AlreadyApplied"), "True")
+        XCTAssertEqual(renderedXMP.simpleValue(namespace: XMPNamespace.crs, property: "Exposure2012"), "+1.50")
+        XCTAssertTrue(renderedXMP.simpleValue(namespace: XMPNamespace.xmp, property: "CreatorTool")?.hasPrefix("Aagedal FTP Sync") == true)
+        XCTAssertNil(renderedXMP.simpleValue(namespace: MetadataWriter.autoDraftNamespace, property: "DraftDigest"))
+
+        // Larger maxLongEdge must never upscale
+        let noUpscaleURL = root.appendingPathComponent("TA_001_noupscale.jpg")
+        let settingsNoUpscale = MetadataAutoDraftSettings(
+            mode: .fast,
+            outputMode: .renderedOnly,
+            jpegQuality: 90,
+            maxLongEdge: 2048
+        )
+        _ = try await AutoDevelopImageRenderer.shared.renderJPEG(
+            AutoDraftRenderRequest(
+                sourceImageURL: sourceURL,
+                metadataSourceURL: sourceURL,
+                sidecarURL: nil,
+                relativePath: "TA_001.JPG",
+                draft: draft,
+                settings: settingsNoUpscale,
+                destinationURL: noUpscaleURL
+            )
+        )
+        let noUpscaleStats = try readJPEGDimensionsAndMeanLuma(at: noUpscaleURL)
+        XCTAssertEqual(noUpscaleStats.width, 320)
+        XCTAssertEqual(noUpscaleStats.height, 200)
+    }
+
+    func testRenderedRelativePathDisambiguatesRAWAndJPEGPairs() {
+        let batch = [
+            "TA_001.JPG",
+            "day1/IMG_100.ARW",
+            "day1/IMG_100.JPG",
+            "day1/IMG_200.NEF",
+        ]
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.renderedRelativePath(for: "TA_001.JPG", allCandidatePaths: batch),
+            "TA_001.jpg"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.renderedRelativePath(for: "day1/IMG_100.ARW", allCandidatePaths: batch),
+            "day1/IMG_100_ARW.jpg"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.renderedRelativePath(for: "day1/IMG_100.JPG", allCandidatePaths: batch),
+            "day1/IMG_100_JPG.jpg"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.renderedRelativePath(for: "day1/IMG_200.NEF", allCandidatePaths: batch),
+            "day1/IMG_200.jpg"
+        )
+    }
+
+    func testRenderOutputSettingsValidationAndConfigurationTransfer() throws {
+        // 1. xmpOnly omits render-specific keys for backward compatibility
+        let xmpOnly = MetadataAutoDraftSettings(mode: .fast, outputMode: .xmpOnly)
+        let xmpOnlyJSON = String(decoding: try JSONEncoder().encode(xmpOnly), as: UTF8.self)
+        XCTAssertFalse(xmpOnlyJSON.contains("outputMode"))
+        XCTAssertFalse(xmpOnlyJSON.contains("jpegQuality"))
+        XCTAssertFalse(xmpOnlyJSON.contains("renderedLocation"))
+
+        // 2. Render modes round-trip all settings
+        let customEndpoint = Endpoint(kind: .local, localPath: "/tmp/auto-edited-custom", bookmark: Data([9, 8, 7]))
+        let renderedSettings = MetadataAutoDraftSettings(
+            mode: .fast,
+            useFaceDetection: false,
+            outputMode: .renderedOnly,
+            renderedLocation: .customFolder,
+            renderedFolder: customEndpoint,
+            jpegQuality: 85,
+            maxLongEdge: 2048
+        )
+        let encoded = try JSONEncoder().encode(renderedSettings)
+        let decoded = try JSONDecoder().decode(MetadataAutoDraftSettings.self, from: encoded)
+        XCTAssertEqual(decoded, renderedSettings)
+
+        // 3. Out-of-range quality or maxLongEdge fails decoding strictly
+        for invalidPayload in [
+            #"{"mode":"fast","useFaceDetection":true,"outputMode":"renderedOnly","jpegQuality":10}"#,
+            #"{"mode":"fast","useFaceDetection":true,"outputMode":"renderedOnly","jpegQuality":101}"#,
+            #"{"mode":"fast","useFaceDetection":true,"outputMode":"renderedOnly","maxLongEdge":100}"#,
+            #"{"mode":"fast","useFaceDetection":true,"outputMode":"renderedOnly","maxLongEdge":50000}"#,
+        ] {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(MetadataAutoDraftSettings.self, from: Data(invalidPayload.utf8))
+            ) { error in
+                XCTAssertEqual(error as? MetadataAutoDraftSettingsError, .invalidSettings)
+            }
+        }
+
+        // 4. SyncJob validation checks for custom rendered folder
+        var job = SyncJob(
+            name: "Render Validation",
+            left: Endpoint(kind: .local, localPath: "/tmp/src", bookmark: Data([1])),
+            right: Endpoint(kind: .local, localPath: "/tmp/dst", bookmark: Data([2])),
+            direction: .leftToRight
+        )
+        job.metadataAutoDraft = MetadataAutoDraftSettings(
+            outputMode: .xmpAndRendered,
+            renderedLocation: .customFolder,
+            renderedFolder: nil
+        )
+        XCTAssertEqual(job.validationMessage, MetadataAutoDraftSettingsError.requiresRenderedFolder.localizedDescription)
+
+        job.metadataAutoDraft?.renderedFolder = Endpoint(kind: .ftp, host: "ftp.example.org", username: "user")
+        XCTAssertEqual(job.validationMessage, MetadataAutoDraftSettingsError.renderedFolderMustBeLocal.localizedDescription)
+
+        job.metadataAutoDraft?.renderedFolder = Endpoint(kind: .local, localPath: "/tmp/dst/sub", bookmark: Data([3]))
+        XCTAssertEqual(job.validationMessage, MetadataAutoDraftSettingsError.renderedFolderOverlapsOtherFolders.localizedDescription)
+
+        job.metadataAutoDraft?.renderedFolder = Endpoint(kind: .local, localPath: "/tmp/src", bookmark: Data([3]))
+        XCTAssertEqual(job.validationMessage, MetadataAutoDraftSettingsError.renderedFolderOverlapsOtherFolders.localizedDescription)
+
+        job.metadataAutoDraft?.renderedFolder = customEndpoint
+        XCTAssertNil(job.validationMessage)
+
+        // 5. ConfigurationTransfer strips security-scoped bookmarks on renderedFolder
+        let transfer = ConfigurationTransfer(scope: .jobs, jobs: [job], metadataPresets: [], photographers: [])
+        let transferDecoded = try ConfigurationTransferCodec.decode(
+            ConfigurationTransferCodec.encode(transfer, password: nil),
+            password: nil
+        )
+        let transferredFolder = try XCTUnwrap(transferDecoded.jobs.first?.metadataAutoDraft?.renderedFolder)
+        XCTAssertEqual(transferredFolder.localPath, "/tmp/auto-edited-custom")
+        XCTAssertNil(transferredFolder.bookmark)
+    }
+
+    func testSyncXMPAndRenderedToAutoEditedSubfolderAndStaleReprocess() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftRenderSubfolder-\(UUID().uuidString)")
+        let sourceDir = root.appendingPathComponent("source")
+        let destDir = root.appendingPathComponent("dest")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let taPhoto = sourceDir.appendingPathComponent("TA_001.JPG")
+        let samPhoto = sourceDir.appendingPathComponent("SAM_001.JPG")
+        let preEditedPhoto = sourceDir.appendingPathComponent("TA_002.JPG")
+        for url in [taPhoto, samPhoto, preEditedPhoto] {
+            try writeUnderexposedSceneJPEG(to: url, width: 120, height: 80)
+        }
+        var preMeta = try ImageMetadata.read(from: preEditedPhoto)
+        var preXMP = preMeta.xmp ?? XMPData()
+        preXMP.setValue(.simple("True"), namespace: XMPNamespace.crs, property: "HasSettings")
+        preXMP.setValue(.simple("+1.10"), namespace: XMPNamespace.crs, property: "Exposure2012")
+        preMeta.xmp = preXMP
+        _ = try preMeta.write(to: preEditedPhoto)
+
+        let taProfile = PhotographerProfile(name: "Truls", filenamePrefix: "TA", creator: "Truls Aagedal", copyrightNotice: "© Truls")
+        var samProfile = PhotographerProfile(name: "Sam", filenamePrefix: "SAM", creator: "Sam", copyrightNotice: "")
+        samProfile.disablesAutoDraft = true
+
+        let sourceBookmark = try FolderBookmark.create(for: sourceDir)
+        let destBookmark = try FolderBookmark.create(for: destDir)
+        var job = SyncJob(
+            name: "Auto Edited Subfolder Sync",
+            left: Endpoint(kind: .local, localPath: sourceBookmark.resolvedURL.path, bookmark: sourceBookmark.data),
+            right: Endpoint(kind: .local, localPath: destBookmark.resolvedURL.path, bookmark: destBookmark.data),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .photos)
+        )
+        var clipFields = ScheduledMetadataFields()
+        clipFields.headline = "Press Event"
+        let clip = MetadataScheduleClip(
+            photographerID: taProfile.id,
+            name: "Main Stage",
+            startsAt: Date().addingTimeInterval(-3_600),
+            endsAt: Date().addingTimeInterval(3_600),
+            fields: clipFields
+        )
+        job.metadataAutomation = MetadataAutomation(
+            isEnabled: true,
+            photographers: [taProfile, samProfile],
+            clips: [clip]
+        )
+        job.metadataAutoDraft = MetadataAutoDraftSettings(
+            mode: .fast,
+            useFaceDetection: false,
+            outputMode: .xmpAndRendered,
+            renderedLocation: .autoEditedSubfolder,
+            jpegQuality: 90,
+            maxLongEdge: nil
+        )
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json"))
+        )
+        let first = try await engine.run(
+            job: job,
+            leftPassword: nil,
+            rightPassword: nil,
+            knownPhotographers: [taProfile, samProfile]
+        )
+        XCTAssertEqual(first.transferred, 3)
+
+        // 1. Original TA_001.JPG has non-destructive XMP AND Auto Edited/TA_001.jpg has baked JPEG + IPTC
+        let taOrig = destDir.appendingPathComponent("TA_001.JPG")
+        let autoEditedDir = destDir.appendingPathComponent(ManagedOutputFolder.autoEdited.directoryName)
+        let taRendered = autoEditedDir.appendingPathComponent("TA_001.jpg")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: taRendered.path))
+
+        let origXMP = try XCTUnwrap(ImageMetadata.read(from: taOrig).xmp)
+        XCTAssertEqual(origXMP.simpleValue(namespace: XMPNamespace.crs, property: "AlreadyApplied"), "False")
+
+        let renderedMeta = try ImageMetadata.read(from: taRendered)
+        XCTAssertEqual(renderedMeta.iptc.byline, "Truls Aagedal")
+        XCTAssertEqual(renderedMeta.iptc.headline, "Press Event")
+        let renderedXMP = try XCTUnwrap(renderedMeta.xmp)
+        XCTAssertEqual(renderedXMP.simpleValue(namespace: XMPNamespace.crs, property: "AlreadyApplied"), "True")
+
+        let origStats = try readJPEGDimensionsAndMeanLuma(at: taOrig)
+        let renderedStats = try readJPEGDimensionsAndMeanLuma(at: taRendered)
+        XCTAssertGreaterThan(renderedStats.meanLuma, origStats.meanLuma + 10.0)
+
+        // 2. Opted-out photographer and externally edited photo are not rendered into Auto Edited/
+        XCTAssertFalse(FileManager.default.fileExists(atPath: autoEditedDir.appendingPathComponent("SAM_001.jpg").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: autoEditedDir.appendingPathComponent("TA_002.jpg").path))
+
+        // 3. Re-running sync must not re-download or conflict with Auto Edited subfolder
+        let second = try await engine.run(
+            job: job,
+            leftPassword: nil,
+            rightPassword: nil,
+            knownPhotographers: [taProfile, samProfile]
+        )
+        XCTAssertEqual(second.transferred, 0)
+
+        // 4. Preview excludes Auto Edited subfolder
+        let preview = try await MetadataPreviewService.previewLocalFolder(
+            at: destDir,
+            savedJob: job,
+            knownPhotographers: [taProfile, samProfile]
+        )
+        XCTAssertFalse(preview.items.contains { $0.relativePath.hasPrefix("Auto Edited/") })
+
+        // 5. Deleting a rendered file causes staleOrIncomplete reprocess to regenerate it
+        try FileManager.default.removeItem(at: taRendered)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: taRendered.path))
+        let reprocessed = try await engine.reprocessExistingLocalFiles(
+            job: job,
+            filter: .staleOrIncomplete,
+            latestOutcomes: first.metadataReport.latestOutcomes,
+            knownPhotographers: [taProfile, samProfile]
+        )
+        XCTAssertEqual(reprocessed.failed, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: taRendered.path))
+    }
+
+    func testSyncRenderedOnlyToCustomFolderLeavesOriginalsCleanAndUpgradesFromXMPOnly() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftRenderCustom-\(UUID().uuidString)")
+        let sourceDir = root.appendingPathComponent("source")
+        let destDir = root.appendingPathComponent("dest")
+        let customDir = root.appendingPathComponent("custom-edited")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try writeUnderexposedSceneJPEG(to: sourceDir.appendingPathComponent("TA_001.JPG"), width: 480, height: 360)
+
+        let sourceBookmark = try FolderBookmark.create(for: sourceDir)
+        let destBookmark = try FolderBookmark.create(for: destDir)
+        let customBookmark = try FolderBookmark.create(for: customDir)
+        var job = SyncJob(
+            name: "Rendered Only Custom Folder",
+            left: Endpoint(kind: .local, localPath: sourceBookmark.resolvedURL.path, bookmark: sourceBookmark.data),
+            right: Endpoint(kind: .local, localPath: destBookmark.resolvedURL.path, bookmark: destBookmark.data),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .photos)
+        )
+        job.metadataAutoDraft = MetadataAutoDraftSettings(
+            mode: .fast,
+            useFaceDetection: false,
+            outputMode: .renderedOnly,
+            renderedLocation: .customFolder,
+            renderedFolder: Endpoint(kind: .local, localPath: customBookmark.resolvedURL.path, bookmark: customBookmark.data),
+            jpegQuality: 88,
+            maxLongEdge: 320
+        )
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json"))
+        )
+        let first = try await engine.run(job: job, leftPassword: nil, rightPassword: nil)
+        XCTAssertEqual(first.transferred, 1)
+
+        // Original synced file has NO Camera Raw XMP edits
+        let origURL = destDir.appendingPathComponent("TA_001.JPG")
+        XCTAssertFalse(try MetadataWriter.hasExistingCameraRawDevelopSettings(at: origURL, relativePath: "TA_001.JPG"))
+
+        // Custom folder contains resized, brighter JPEG with AlreadyApplied="True"
+        let customRenderedURL = customDir.appendingPathComponent("TA_001.jpg")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: customRenderedURL.path))
+        let stats = try readJPEGDimensionsAndMeanLuma(at: customRenderedURL)
+        XCTAssertEqual(stats.width, 320)
+        XCTAssertEqual(stats.height, 240)
+        let renderedXMP = try XCTUnwrap(ImageMetadata.read(from: customRenderedURL).xmp)
+        XCTAssertEqual(renderedXMP.simpleValue(namespace: XMPNamespace.crs, property: "AlreadyApplied"), "True")
+
+        // Audit outcome should be .applied so staleOrIncomplete sees it as up-to-date
+        XCTAssertEqual(first.metadataReport.latestOutcomes["TA_001.JPG"]?.status, .applied)
+
+        let second = try await engine.run(job: job, leftPassword: nil, rightPassword: nil)
+        XCTAssertEqual(second.transferred, 0)
+
+        // Preview in renderedOnly mode still reports .willApply for renderable photos
+        let preview = try await MetadataPreviewService.previewLocalFolder(at: destDir, savedJob: job)
+        XCTAssertEqual(preview.items.first?.status, .willApply)
+
+        // Switching destination to autoEditedSubfolder changes fingerprint and renders on staleOrIncomplete reprocess
+        job.metadataAutoDraft?.renderedLocation = .autoEditedSubfolder
+        job.metadataAutoDraft?.renderedFolder = nil
+        let upgraded = try await engine.reprocessExistingLocalFiles(
+            job: job,
+            filter: .staleOrIncomplete,
+            latestOutcomes: first.metadataReport.latestOutcomes
+        )
+        XCTAssertEqual(upgraded.applied, 1)
+        let subfolderRenderedURL = destDir
+            .appendingPathComponent(ManagedOutputFolder.autoEdited.directoryName)
+            .appendingPathComponent("TA_001.jpg")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: subfolderRenderedURL.path))
+    }
+
     // MARK: - Helpers
 
     private func writeSolidJPEG(to url: URL, r: UInt8, g: UInt8, b: UInt8) throws {
@@ -556,9 +1023,7 @@ final class AutoDraftSyncTests: XCTestCase {
         try writeRGBAAsJPEG(bytes: bytes, width: width, height: height, to: url)
     }
 
-    private func writeDarkGradientJPEG(to url: URL) throws {
-        let width = 64
-        let height = 64
+    private func writeDarkGradientJPEG(to url: URL, width: Int = 64, height: Int = 64) throws {
         var bytes = [UInt8](repeating: 255, count: width * height * 4)
         for y in 0..<height {
             for x in 0..<width {
@@ -570,6 +1035,52 @@ final class AutoDraftSyncTests: XCTestCase {
             }
         }
         try writeRGBAAsJPEG(bytes: bytes, width: width, height: height, to: url)
+    }
+
+    private func writeUnderexposedSceneJPEG(to url: URL, width: Int = 120, height: Int = 80) throws {
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let idx = (y * width + x) * 4
+                // Anchored black floor (sRGB 4) up to underexposed highlights (sRGB 115)
+                let v = UInt8(4 + ((x + y) * 111) / (width + height))
+                bytes[idx] = v
+                bytes[idx + 1] = v
+                bytes[idx + 2] = v
+            }
+        }
+        try writeRGBAAsJPEG(bytes: bytes, width: width, height: height, to: url)
+    }
+
+    private func readJPEGDimensionsAndMeanLuma(at url: URL) throws -> (width: Int, height: Int, meanLuma: Double) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw AppError.transferFailed("Could not decode JPEG at \(url.path).")
+        }
+        let width = cgImage.width
+        let height = cgImage.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw AppError.transferFailed("Could not create CGContext for JPEG inspection.")
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var sum = 0.0
+        for i in 0..<(width * height) {
+            let r = Double(bytes[i * 4])
+            let g = Double(bytes[i * 4 + 1])
+            let b = Double(bytes[i * 4 + 2])
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        return (width, height, sum / Double(max(width * height, 1)))
     }
 
     private func writeRGBAAsJPEG(bytes: [UInt8], width: Int, height: Int, to url: URL) throws {

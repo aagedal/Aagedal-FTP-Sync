@@ -103,6 +103,7 @@ struct MetadataProcessingResult: Equatable, Sendable {
     var voiceMemoDependencyRevisions: [String: String] = [:]
     var autoDraftNote: String? = nil
     var autoDraftDependencyRevisions: [String: String] = [:]
+    var autoDraftRenderPlan: ResolvedAutoDraftChanges? = nil
 
     init(changes: ResolvedMetadataChanges, context: MetadataTemplateContext?,
          fields: [MetadataWritableField: MetadataProcessingFieldOutcome],
@@ -182,6 +183,7 @@ struct MetadataProcessingResult: Equatable, Sendable {
 
     func addingAutoDraft(
         _ autoDraft: ResolvedAutoDraftChanges?,
+        renderPlan: ResolvedAutoDraftChanges? = nil,
         note: String?,
         dependencyRevisions: [String: String]
     ) -> Self {
@@ -214,6 +216,7 @@ struct MetadataProcessingResult: Equatable, Sendable {
         copy.voiceMemoDependencyRevisions = voiceMemoDependencyRevisions
         copy.autoDraftNote = note
         copy.autoDraftDependencyRevisions = dependencyRevisions
+        copy.autoDraftRenderPlan = renderPlan
         return copy
     }
 }
@@ -402,15 +405,33 @@ enum MetadataProcessingCoordinator {
                matchedPhotographer: matchedPhotographer
            ) {
             try Task.checkCancellation()
-            let autoDraftRevisions = ["auto-draft": AutoDevelopImageAnalyzer.dependencyRevision]
+            var autoDraftRevisions = ["auto-draft": AutoDevelopImageAnalyzer.dependencyRevision]
+            if autoDraft.rendersEditedCopies {
+                autoDraftRevisions["auto-draft-renderer"] = AutoDevelopImageRenderer.dependencyRevision
+            }
             if try MetadataWriter.hasExternalCameraRawDevelopSettings(at: fileURL, relativePath: relativePath) {
                 result.autoDraftNote = "Auto Draft skipped: existing Camera Raw edits preserved."
                 result.autoDraftDependencyRevisions = autoDraftRevisions
             } else {
                 let solved = try await services.analyzeAutoDraft(fileURL, relativePath, autoDraft)
+                let xmpAutoDraft = (autoDraft.writesXMP && solved?.settings.hasDevelopAdjustments == true) ? solved : nil
+                let renderPlan = autoDraft.rendersEditedCopies ? solved : nil
+                let note: String
+                if let solved {
+                    if autoDraft.outputMode == .renderedOnly {
+                        note = "\(solved.summary) · Rendered JPEG"
+                    } else if autoDraft.outputMode == .xmpAndRendered {
+                        note = "\(solved.summary) · XMP + Rendered JPEG"
+                    } else {
+                        note = solved.summary
+                    }
+                } else {
+                    note = "Auto Draft: photo already balanced; no adjustments needed."
+                }
                 result = result.addingAutoDraft(
-                    solved,
-                    note: solved?.summary ?? "Auto Draft: photo already balanced; no adjustments needed.",
+                    xmpAutoDraft,
+                    renderPlan: renderPlan,
+                    note: note,
                     dependencyRevisions: autoDraftRevisions
                 )
             }

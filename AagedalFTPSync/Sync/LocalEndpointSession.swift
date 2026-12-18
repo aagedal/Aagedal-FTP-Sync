@@ -4,6 +4,7 @@ import Foundation
 struct LocalEndpointSession: EndpointSession, EndpointFileLookupSession, @unchecked Sendable {
     private let access: BookmarkAccess
     private let rootURL: URL
+    private let excludedTopLevelDirectories: Set<String>
     private let fileManager = FileManager.default
     private let holdingURLFactory: @Sendable (URL) -> URL
     private let holdingRemoval: @Sendable (URL) throws -> Void
@@ -41,6 +42,7 @@ struct LocalEndpointSession: EndpointSession, EndpointFileLookupSession, @unchec
     init(
         endpoint: Endpoint,
         managedFolder: ManagedOutputFolder? = nil,
+        excludedTopLevelDirectories: Set<String> = [],
         holdingURLFactory: @escaping @Sendable (URL) -> URL = { source in
             source.deletingLastPathComponent().appendingPathComponent(
                 ".aagedal-sync-\(UUID().uuidString).hold"
@@ -56,6 +58,9 @@ struct LocalEndpointSession: EndpointSession, EndpointFileLookupSession, @unchec
         operationMeasurement: (@Sendable (MeasuredOperation, Duration) -> Void)? = nil
     ) throws {
         access = try BookmarkAccess(endpoint: endpoint)
+        self.excludedTopLevelDirectories = Set(excludedTopLevelDirectories.map {
+            $0.precomposedStringWithCanonicalMapping.lowercased()
+        })
         self.holdingURLFactory = holdingURLFactory
         self.holdingRemoval = holdingRemoval
         self.matchingImportHook = matchingImportHook
@@ -88,7 +93,7 @@ struct LocalEndpointSession: EndpointSession, EndpointFileLookupSession, @unchec
             throw AppError.folderPermissionLost("The selected folder changed through a symbolic link: \(rootURL.path).")
         }
         let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
         if !includeSubdirectories {
             options.insert(.skipsSubdirectoryDescendants)
@@ -110,14 +115,22 @@ struct LocalEndpointSession: EndpointSession, EndpointFileLookupSession, @unchec
         while let url = enumerator.nextObject() as? URL {
             try Task.checkCancellation()
             let values = try url.resourceValues(forKeys: keys)
+            let path = url.path
+            guard path.hasPrefix(rootPrefix) else { continue }
+            let relative = String(path.dropFirst(rootPrefix.count))
+            if !excludedTopLevelDirectories.isEmpty,
+               let firstComponent = relative.split(separator: "/", maxSplits: 1).first,
+               excludedTopLevelDirectories.contains(String(firstComponent).precomposedStringWithCanonicalMapping.lowercased()) {
+                if values.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
             guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
             // The root is canonicalized at admission and DirectoryEnumerator does
             // not descend through symbolic links. Keep its lexical path instead of
             // resolving every ancestor again for every file in a large folder.
             // Actual reads/writes still revalidate all ancestors through safeURL.
-            let path = url.path
-            guard path.hasPrefix(rootPrefix) else { continue }
-            let relative = String(path.dropFirst(rootPrefix.count))
             guard !relative.isEmpty,
                   includeSubdirectories || !relative.contains("/"),
                   !PathSafety.isInternalStagingPath(relative) else { continue }

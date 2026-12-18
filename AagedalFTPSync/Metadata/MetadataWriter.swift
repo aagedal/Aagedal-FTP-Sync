@@ -702,7 +702,7 @@ enum MetadataWriter {
         assessments.append(appendingUnique(changes.names, to: personInImage) == personInImage ? .matches : .willChange)
     }
 
-    private static let autoDraftNamespace = "https://aagedal.no/ftp-sync/auto-draft/1.0/"
+    static let autoDraftNamespace = "https://aagedal.no/ftp-sync/auto-draft/1.0/"
     private static let photoAgentNamespace = "http://aagedal.me/ns/photo/1.0/"
 
     private static let autoDraftManagedCRSProperties: [String] = [
@@ -880,6 +880,22 @@ enum MetadataWriter {
             xmp.setValue(.simple(value), namespace: XMPNamespace.crs, property: property)
         }
         xmp.setValue(.simple(autoDraftDigest(in: xmp)), namespace: autoDraftNamespace, property: "outputSHA256")
+    }
+
+    /// Documents Auto Draft settings that were already baked into a rendered JPEG's pixels.
+    /// Sets `AlreadyApplied="True"` so Bridge, Camera Raw, Lightroom, and Photo Agent do not
+    /// re-apply the adjustments on top of the rendered image.
+    static func applyBakedAutoDraft(_ autoDraft: ResolvedAutoDraftChanges, to xmp: inout XMPData) {
+        let fields = autoDraftCRSFields(for: autoDraft)
+        guard !fields.isEmpty else { return }
+        xmp.setValue(.simple(autoDraft.settings.version ?? "15.4"), namespace: XMPNamespace.crs, property: "Version")
+        xmp.setValue(.simple(autoDraft.settings.processVersion ?? "15.4"), namespace: XMPNamespace.crs, property: "ProcessVersion")
+        xmp.setValue(.simple("True"), namespace: XMPNamespace.crs, property: "HasSettings")
+        xmp.setValue(.simple("True"), namespace: XMPNamespace.crs, property: "AlreadyApplied")
+        xmp.setValue(.simple("234881024"), namespace: XMPNamespace.crs, property: "CompatibleVersion")
+        for (property, value) in fields {
+            xmp.setValue(.simple(value), namespace: XMPNamespace.crs, property: property)
+        }
     }
 
     private static func assessAutoDraft(

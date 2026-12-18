@@ -265,11 +265,13 @@ enum ProcessedFilesLocation: String, Codable, CaseIterable, Identifiable, Sendab
 enum ManagedOutputFolder: Sendable {
     case syncedFiles
     case processedFiles
+    case autoEdited
 
     var directoryName: String {
         switch self {
         case .syncedFiles: "Synced Files"
         case .processedFiles: "Processed Files"
+        case .autoEdited: "Auto Edited"
         }
     }
 
@@ -408,13 +410,43 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
     }
 
     func validateMetadataAutoDraftContext() throws {
-        guard metadataAutoDraft != nil else { return }
+        guard let autoDraft = metadataAutoDraft else { return }
+        try autoDraft.validate()
         guard direction != .bidirectional else {
             throw MetadataAutoDraftSettingsError.requiresOneWayJob
         }
         let target = direction == .leftToRight ? right : left
         guard target.kind == .local else {
             throw MetadataAutoDraftSettingsError.requiresLocalDestination
+        }
+        if autoDraft.rendersEditedCopies && autoDraft.renderedLocation == .customFolder {
+            guard let renderedFolder = autoDraft.renderedFolder else {
+                throw MetadataAutoDraftSettingsError.requiresRenderedFolder
+            }
+            guard renderedFolder.kind == .local else {
+                throw MetadataAutoDraftSettingsError.renderedFolderMustBeLocal
+            }
+            let renderedPath = renderedFolder.localPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !renderedPath.isEmpty {
+                let renderedURL = URL(fileURLWithPath: renderedPath)
+                    .standardizedFileURL.resolvingSymlinksInPath()
+                var otherEndpoints = [left, right]
+                if movesProcessedFiles, effectiveProcessedFilesLocation == .customFolder, let processedFolder {
+                    otherEndpoints.append(processedFolder)
+                }
+                for endpoint in otherEndpoints where endpoint.kind == .local {
+                    let endpointPath = endpoint.localPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !endpointPath.isEmpty else { continue }
+                    let endpointURL = URL(fileURLWithPath: endpointPath)
+                        .standardizedFileURL.resolvingSymlinksInPath()
+                    let foldersOverlap = renderedURL == endpointURL
+                        || renderedURL.path.hasPrefix(endpointURL.path + "/")
+                        || endpointURL.path.hasPrefix(renderedURL.path + "/")
+                    guard !foldersOverlap else {
+                        throw MetadataAutoDraftSettingsError.renderedFolderOverlapsOtherFolders
+                    }
+                }
+            }
         }
     }
 
@@ -541,6 +573,25 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
 
     var usesManagedFolderStructure: Bool {
         movesProcessedFiles && effectiveProcessedFilesLocation == .processedSubfolder
+    }
+
+    var usesAutoEditedSubfolder: Bool {
+        metadataAutoDraft?.usesAutoEditedSubfolder == true
+    }
+
+    var autoEditedDisplayPath: String? {
+        guard let autoDraft = metadataAutoDraft, autoDraft.rendersEditedCopies else { return nil }
+        switch autoDraft.renderedLocation {
+        case .autoEditedSubfolder:
+            guard let destinationEndpoint, destinationEndpoint.kind == .local,
+                  !destinationEndpoint.localPath.isEmpty else { return nil }
+            return URL(fileURLWithPath: destinationEndpoint.localPath)
+                .appendingPathComponent(ManagedOutputFolder.autoEdited.directoryName, isDirectory: true)
+                .path
+        case .customFolder:
+            guard let path = autoDraft.renderedFolder?.localPath, !path.isEmpty else { return nil }
+            return path
+        }
     }
 
     var destinationEndpoint: Endpoint? {
@@ -698,6 +749,13 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
         catch { return error.localizedDescription }
         do { try validateMetadataAutoDraftContext() }
         catch { return error.localizedDescription }
+        if let autoDraft = metadataAutoDraft,
+           autoDraft.rendersEditedCopies,
+           autoDraft.renderedLocation == .customFolder,
+           let renderedFolder = autoDraft.renderedFolder,
+           let message = renderedFolder.validationMessage {
+            return "Auto Edited folder: \(message)"
+        }
         if let metadataAutomation, metadataAutomation.isEnabled {
             guard direction != .bidirectional else {
                 return "Automatic metadata is only available for one-way jobs."

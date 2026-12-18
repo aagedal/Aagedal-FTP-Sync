@@ -51,7 +51,7 @@ struct SyncRemoteHost: Hashable, Sendable {
     }
 
     static func hosts(for job: SyncJob) -> Set<SyncRemoteHost> {
-        Set([job.left, job.right, job.processedFolder].compactMap { endpoint in
+        Set([job.left, job.right, job.processedFolder, job.metadataAutoDraft?.renderedFolder].compactMap { endpoint in
             endpoint.flatMap(SyncRemoteHost.init(endpoint:))
         })
     }
