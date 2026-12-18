@@ -276,6 +276,107 @@ final class MetadataProgrammingCoordinatorTests: XCTestCase {
         }
     }
 
+    func testSyncSchedulerNotifiesBusyChangesAndWaitUntilNotRunningResumesAndCancels() async throws {
+        final class RecordingDelegate: SyncSchedulerDelegate {
+            var busyNotifications: [UUID?] = []
+            func syncSchedulerJob(_ jobID: UUID) -> SyncJob? { nil }
+            func syncSchedulerPerformSync(_ jobID: UUID) async -> SyncAttempt { .skipped }
+            func syncSchedulerDidStop(_ jobID: UUID) {}
+            func syncSchedulerDidChangeBusyState(_ jobID: UUID?) { busyNotifications.append(jobID) }
+            func syncScheduler(_ jobID: UUID, scheduledNextRunAt date: Date, after attempt: SyncAttempt) {}
+        }
+
+        let scheduler = SyncScheduler()
+        let delegate = RecordingDelegate()
+        scheduler.delegate = delegate
+        let jobID = UUID()
+
+        XCTAssertTrue(scheduler.beginRunning(jobID))
+        XCTAssertEqual(delegate.busyNotifications, [jobID])
+
+        let resumed = XCTestExpectation(description: "Waiter resumes when endRunning fires")
+        let waiter = Task { @MainActor in
+            await scheduler.waitUntilNotRunning(jobID)
+            resumed.fulfill()
+        }
+        await Task.yield()
+        scheduler.endRunning(jobID)
+        await fulfillment(of: [resumed], timeout: 2)
+        _ = await waiter.value
+        XCTAssertEqual(delegate.busyNotifications, [jobID, jobID])
+
+        // Cancellation unblocks a waiting task without needing endRunning.
+        XCTAssertTrue(scheduler.beginRunning(jobID))
+        let cancelled = XCTestExpectation(description: "Cancelled waiter returns promptly")
+        let cancellableWaiter = Task { @MainActor in
+            await scheduler.waitUntilNotRunning(jobID)
+            cancelled.fulfill()
+        }
+        await Task.yield()
+        cancellableWaiter.cancel()
+        await fulfillment(of: [cancelled], timeout: 2)
+        _ = await cancellableWaiter.value
+        scheduler.endRunning(jobID)
+    }
+
+    func testReprocessPreflightQueuesBehindActiveSyncAndCompletesWithoutGettingStuck() async throws {
+        let controller = SyncConcurrencyController(policy: .init(globalLimit: 1, perHostLimit: nil))
+        let heldLease = try await controller.acquire(hosts: [])
+        let (root, store, _, coordinator, jobID, otherJobID) = try switchFixture(
+            realFolders: true, concurrencyController: controller)
+        defer { try? FileManager.default.removeItem(at: root) }
+        store.removeJob(otherJobID)
+        store.selectedJobID = jobID
+        coordinator.loadSelectedJob(from: store)
+
+        // Start a manual sync that blocks on the concurrency lease (job is busy syncing).
+        store.runNow(jobID)
+        let syncQueuedDeadline = Date().addingTimeInterval(5)
+        while await controller.snapshot().pendingCount == 0, Date() < syncQueuedDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(store.isJobBusy(jobID))
+
+        // Reprocess must remain available while a normal sync is in flight and queue cleanly behind it.
+        XCTAssertTrue(coordinator.canReprocessMetadata(in: store))
+        XCTAssertNil(coordinator.reprocessDisabledReason(in: store))
+        XCTAssertTrue(store.preflightMetadataReprocess(jobID))
+        XCTAssertEqual(store.metadataReprocessPhases[jobID], .preflighting)
+
+        // Release the held lease: the active sync finishes (or skips) and preflight completes to .ready.
+        await controller.release(heldLease)
+        let doneDeadline = Date().addingTimeInterval(5)
+        while store.isJobBusy(jobID), Date() < doneDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.isJobBusy(jobID))
+        guard case .ready = store.metadataReprocessPhases[jobID] else {
+            return XCTFail("Expected preflight to finish cleanly instead of getting stuck, got \(String(describing: store.metadataReprocessPhases[jobID]))")
+        }
+    }
+
+    func testReprocessDisabledReasonExplainsBlockersClearly() throws {
+        let (root, store, _, coordinator, jobID, _) = try switchFixture(realFolders: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        store.selectedJobID = jobID
+        coordinator.loadSelectedJob(from: store)
+        XCTAssertNil(coordinator.reprocessDisabledReason(in: store))
+
+        coordinator.draft.timestampPolicy = .localArrival
+        XCTAssertFalse(coordinator.canReprocessMetadata(in: store))
+        XCTAssertEqual(
+            coordinator.reprocessDisabledReason(in: store),
+            "Arrival timestamps were not recorded for existing files. Choose source modification or camera capture time."
+        )
+
+        coordinator.draft.isEnabled = false
+        XCTAssertFalse(coordinator.canReprocessMetadata(in: store))
+        XCTAssertEqual(
+            coordinator.reprocessDisabledReason(in: store),
+            "Enable scheduled metadata, geocoding, face recognition, or Auto Draft before reprocessing."
+        )
+    }
+
     func testIndependentReprocessingAdmissionPreservesRuntimeAndTimestampGuards() throws {
         let coordinator = MetadataProgrammingCoordinator()
         var job = previewJob()

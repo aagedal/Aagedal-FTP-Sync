@@ -296,7 +296,11 @@ struct MetadataProgrammingView: View {
                         .disabled(!coordinator.canReprocessMetadata(in: store))
                     }
                 } else if coordinator.isPreflighting(in: store) {
-                    Button("Checking Files…") {}
+                    Button(
+                        coordinator.loadedJobID.map(store.isSyncActive) == true
+                            ? "Waiting for Sync…"
+                            : "Checking Files…"
+                    ) {}
                         .disabled(true)
                 }
                 Button("Cancel", role: .cancel) {
@@ -1015,7 +1019,7 @@ struct MetadataProgrammingView: View {
     }
 
     private var reprocessHelp: String {
-        coordinator.reprocessHelp
+        coordinator.reprocessHelp(in: store)
     }
 
     private var reprocessConfirmationMessage: String {

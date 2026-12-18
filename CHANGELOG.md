@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.1.2 — 2026-12-18
+
+- Fix manual **Reprocess** button reliability on active sync jobs:
+  - Notify SwiftUI on every `SyncScheduler` busy-state transition so Reprocess and job
+    actions never stay stuck disabled after a sync finishes, skips, or stops.
+  - Queue manual reprocessing and preflight cleanly behind an in-flight sync tick instead
+    of disabling the Reprocess and review-sheet Confirm buttons during background polls.
+  - Clear `.preflighting` on every early exit so the preflight review sheet can no longer
+    get stuck on `"Checking Files…"`.
+  - Show the exact reason whenever Reprocess is disabled in Metadata Programming or Job
+    Settings.
+- Record a SHA-256 digest of the Auto Draft `crs:` output in XMP so reprocessing can
+  safely re-draft untouched Auto Draft photos (for example after changing Fast ↔ Advanced
+  or face detection) while preserving any manual edits made in Adobe Bridge, Camera Raw,
+  or Aagedal Photo Agent.
+
 ## 3.1.1 — 2026-12-18
 
 - Stamp `crs:AlreadyApplied="False"` and `crs:CompatibleVersion="234881024"` when writing

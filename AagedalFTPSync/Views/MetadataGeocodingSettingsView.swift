@@ -200,8 +200,56 @@ struct SavedMetadataProcessingActionsView: View {
               job.metadataAutomation?.isEnabled == true || job.metadataGeocoding?.isEnabled == true || job.metadataFaceRecognition != nil || job.metadataAutoDraft != nil,
               store.metadataFaceRecognitionRuntimeBlocker(for: job) == nil,
               job.direction != .bidirectional, job.destinationEndpoint?.kind == .local,
-              !store.isJobBusy(job.id), store.jobs.first(where: { $0.id == job.id }) == job else { return false }
+              !store.isMetadataReprocessBlockedByActiveOperation(job.id),
+              store.jobs.first(where: { $0.id == job.id }) == job else { return false }
         return true
+    }
+
+    private var reprocessDisabledReason: String? {
+        if hasUnsavedChanges {
+            return "Save the job before previewing or reprocessing its saved settings."
+        }
+        if previewTask != nil {
+            return "Wait for the metadata preview to finish."
+        }
+        if store.isSuspendedForExternalWriter {
+            return "Configuration is locked by another instance. Wait until editing resumes."
+        }
+        guard let job = savedJob, store.jobs.first(where: { $0.id == job.id }) == job else {
+            return "Save this job before reprocessing."
+        }
+        if store.isJobResetting(job.id) {
+            return "Wait for Reset Job to finish before reprocessing."
+        }
+        if store.isMetadataReprocessBlockedByActiveOperation(job.id) {
+            return "Reprocessing is already in progress for this job."
+        }
+        if job.direction == .bidirectional || job.destinationEndpoint?.kind != .local {
+            return "Automatic metadata requires a one-way job with a local destination."
+        }
+        if let blocker = store.metadataFaceRecognitionRuntimeBlocker(for: job) {
+            return blocker
+        }
+        if job.metadataAutomation?.isEnabled == true,
+           job.metadataAutomation?.timestampPolicy == .localArrival {
+            return "Arrival timestamps were not recorded for existing files. Choose source modification or camera capture time in Metadata Programming."
+        }
+        if !(job.metadataAutomation?.isEnabled == true || job.metadataGeocoding?.isEnabled == true || job.metadataFaceRecognition != nil || job.metadataAutoDraft != nil) {
+            return "Enable scheduled metadata, geocoding, face recognition, or Auto Draft before reprocessing."
+        }
+        return nil
+    }
+
+    private var canReprocessSavedFiles: Bool {
+        reprocessDisabledReason == nil
+    }
+
+    private var reprocessHelpText: String {
+        if let reason = reprocessDisabledReason { return reason }
+        if let job = savedJob, store.isSyncActive(job.id) {
+            return "A sync is currently running; reprocessing will start automatically as soon as it finishes."
+        }
+        return "Reprocess matching files in the saved local destination using the saved metadata settings."
     }
 
     private var reprocessPreflight: MetadataReprocessPreflight? {
@@ -217,7 +265,7 @@ struct SavedMetadataProcessingActionsView: View {
                     Text(filter.title).tag(filter)
                 }
             }
-            .disabled(!savedActionsAvailable || reprocessReview != nil)
+            .disabled(!canReprocessSavedFiles || reprocessReview != nil)
             .help(reprocessFilter.explanation)
             .accessibilityIdentifier("saved-processing-filter")
             HStack {
@@ -230,14 +278,17 @@ struct SavedMetadataProcessingActionsView: View {
                         .disabled(!savedActionsAvailable)
                         .accessibilityIdentifier("preview-geocoding")
                     Button("Reprocess Saved Files…", action: startReprocessReview)
-                        .disabled(!savedActionsAvailable)
+                        .disabled(!canReprocessSavedFiles)
+                        .help(reprocessHelpText)
                         .accessibilityIdentifier("reprocess-geocoding")
                 }
             }
             if let job = savedJob {
                 switch store.metadataReprocessPhases[job.id] {
                 case .running:
-                    Text("Reprocessing the local destination…")
+                    Text(store.isSyncActive(job.id)
+                         ? "Waiting for the active sync to finish before reprocessing…"
+                         : "Reprocessing the local destination…")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Stop Reprocessing") { store.cancelMetadataReprocess(job.id) }
                         .accessibilityIdentifier("stop-saved-reprocessing")
@@ -256,12 +307,10 @@ struct SavedMetadataProcessingActionsView: View {
                     EmptyView()
                 }
             }
-            if hasUnsavedChanges {
-                Text("Save the job before previewing or reprocessing its saved settings.")
+            if let reason = reprocessDisabledReason,
+               savedJob.map({ store.metadataReprocessPhases[$0.id] != .running && store.metadataReprocessPhases[$0.id] != .cancelling }) ?? true {
+                Text(reason)
                     .font(.caption).foregroundStyle(.secondary)
-            }
-            if let job = savedJob, let blocker = store.metadataFaceRecognitionRuntimeBlocker(for: job) {
-                Text(blocker).font(.caption).foregroundStyle(.secondary)
             }
             if let errorMessage {
                 Text(errorMessage).font(.caption).foregroundStyle(.red)
@@ -282,22 +331,24 @@ struct SavedMetadataProcessingActionsView: View {
                 } else if let review = reprocessReview,
                           case .failed(let message) = store.metadataReprocessPhases[review.job.id] {
                     Text("Reprocessing failed: \(message)")
+                } else if let review = reprocessReview, store.isSyncActive(review.job.id) {
+                    Text("Waiting for the active sync to finish before checking the saved local destination…")
                 } else {
                     Text("Checking the saved local destination without changing files…")
                 }
             } actions: {
                 if let result = reprocessPreflight {
                     Button("Reprocess Saved Files") { confirmReprocessing() }
-                        .disabled(!savedActionsAvailable || result.ready == 0)
+                        .disabled(!canReprocessSavedFiles || result.ready == 0)
                     if !result.conflictOutputRevisions.isEmpty {
                         Button("Reprocess \(result.conflictOutputRevisions.count) Edited Outputs", role: .destructive) {
                             confirmReprocessing(includeEditedOutputs: true)
                         }
-                        .disabled(!savedActionsAvailable)
+                        .disabled(!canReprocessSavedFiles)
                     }
                 } else if let review = reprocessReview,
                           store.metadataReprocessPhases[review.job.id] == .preflighting {
-                    Button("Checking Files…") {}.disabled(true)
+                    Button(store.isSyncActive(review.job.id) ? "Waiting for Sync…" : "Checking Files…") {}.disabled(true)
                 }
                 Button("Cancel", role: .cancel, action: cancelReprocessReview)
                     .keyboardShortcut(.cancelAction)
@@ -325,7 +376,7 @@ struct SavedMetadataProcessingActionsView: View {
     }
 
     private func startReprocessReview() {
-        guard savedActionsAvailable, let job = savedJob,
+        guard canReprocessSavedFiles, let job = savedJob,
               store.preflightMetadataReprocess(job.id, filter: reprocessFilter) else { return }
         reprocessReview = SavedMetadataReprocessReview(job: job, filter: reprocessFilter)
     }
@@ -336,7 +387,7 @@ struct SavedMetadataProcessingActionsView: View {
     }
 
     private func confirmReprocessing(includeEditedOutputs: Bool = false) {
-        guard savedActionsAvailable, let review = reprocessReview,
+        guard canReprocessSavedFiles, let review = reprocessReview,
               let result = reprocessPreflight else { return }
         guard includeEditedOutputs ? !result.conflictOutputRevisions.isEmpty : result.ready > 0 else { return }
         reprocessReview = nil
