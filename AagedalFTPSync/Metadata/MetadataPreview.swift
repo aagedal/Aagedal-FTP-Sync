@@ -333,11 +333,14 @@ enum MetadataPreviewService {
         guard try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
             throw AppError.invalidConfiguration("Choose a local folder to preview.")
         }
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
         var enumerationOptions: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
         if filter.ignoresSubfolders {
             enumerationOptions.insert(.skipsSubdirectoryDescendants)
         }
+        let excludedAutoEditedDir = autoDraft?.usesAutoEditedSubfolder == true
+            ? ManagedOutputFolder.autoEdited.directoryName.precomposedStringWithCanonicalMapping.lowercased()
+            : nil
         var enumerationError: Error?
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
             options: enumerationOptions, errorHandler: { _, error in enumerationError = error; return false }) else {
@@ -349,7 +352,6 @@ enum MetadataPreviewService {
             let canonical = file.standardizedFileURL.resolvingSymlinksInPath()
             guard canonical.path.hasPrefix(root.path + "/") else { continue }
             let path = String(canonical.path.dropFirst(root.path.count + 1))
-            guard PathSafety.isSafeRelativePath(path), !PathSafety.isInternalStagingPath(path) else { continue }
             let attributes: URLResourceValues
             do { attributes = try file.resourceValues(forKeys: keys) }
             catch {
@@ -358,6 +360,13 @@ enum MetadataPreviewService {
                     detail: "Could not read this file's attributes."))
                 continue
             }
+            if let excludedAutoEditedDir,
+               let first = path.split(separator: "/", maxSplits: 1).first,
+               String(first).precomposedStringWithCanonicalMapping.lowercased() == excludedAutoEditedDir {
+                if attributes.isDirectory == true { enumerator.skipDescendants() }
+                continue
+            }
+            guard PathSafety.isSafeRelativePath(path), !PathSafety.isInternalStagingPath(path) else { continue }
             guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else { continue }
             let modified = attributes.contentModificationDate ?? .distantPast
             guard filter.includes(path: path, modifiedAt: modified, now: arrivalDate) else { continue }
@@ -414,12 +423,14 @@ enum MetadataPreviewService {
                     processingDate: arrivalDate, processingTimeZone: effectiveProcessingTimeZone)
                 processing = resolved
                 if !resolved.resolutionComplete { status = .resolutionIncomplete }
-                else if !resolved.hasProposedChanges { status = .noChanges }
+                else if !resolved.hasProposedChanges {
+                    status = resolved.autoDraftRenderPlan != nil ? .willApply : .noChanges
+                }
                 else {
                     switch try MetadataWriter.assess(resolved.changes, at: canonical, relativePath: path) {
                     case .willApply: status = .willApply
-                    case .alreadyApplied: status = .alreadyApplied
-                    case .existingMetadataPreserved: status = .existingMetadataPreserved
+                    case .alreadyApplied: status = resolved.autoDraftRenderPlan != nil ? .willApply : .alreadyApplied
+                    case .existingMetadataPreserved: status = resolved.autoDraftRenderPlan != nil ? .willApply : .existingMetadataPreserved
                     }
                 }
                 if enabled != nil, scheduled == nil {

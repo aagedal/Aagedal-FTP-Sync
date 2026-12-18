@@ -7,6 +7,7 @@ struct MetadataProcessingServices: Sendable {
     static let shared = MetadataProcessingServices()
     let transcribeVoiceMemo: @Sendable (URL) async throws -> VoiceMemoTranscript
     let analyzeAutoDraft: @Sendable (URL, String, MetadataAutoDraftSettings) async throws -> ResolvedAutoDraftChanges?
+    let renderAutoDraft: @Sendable (AutoDraftRenderRequest) async throws -> Int64
     let offlineGeocoding: MetadataGeocodingService
     private let appleGeocoding: MetadataGeocodingService?
 
@@ -16,10 +17,14 @@ struct MetadataProcessingServices: Sendable {
          analyzeAutoDraft: @escaping @Sendable (URL, String, MetadataAutoDraftSettings) async throws -> ResolvedAutoDraftChanges? = {
              try await AutoDevelopImageAnalyzer.shared.analyze(fileURL: $0, relativePath: $1, settings: $2)
          },
+         renderAutoDraft: @escaping @Sendable (AutoDraftRenderRequest) async throws -> Int64 = {
+             try await AutoDevelopImageRenderer.shared.renderJPEG($0)
+         },
          offlineGeocoding: MetadataGeocodingService = OfflineMetadataGeocodingProvider.makeService(),
          appleGeocoding: MetadataGeocodingService? = AppleMetadataGeocodingProvider.makeService(allowSendingCoordinatesToApple: true)) {
         self.transcribeVoiceMemo = transcribeVoiceMemo
         self.analyzeAutoDraft = analyzeAutoDraft
+        self.renderAutoDraft = renderAutoDraft
         self.offlineGeocoding = offlineGeocoding
         // Both factories are inert. Constructing the shared queue is not consent:
         // every operation must pass the persisted selection check below before use.

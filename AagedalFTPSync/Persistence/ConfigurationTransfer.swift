@@ -517,6 +517,7 @@ extension SyncJob {
         result.left = left.portableCopy()
         result.right = right.portableCopy()
         result.processedFolder = processedFolder?.portableCopy()
+        result.metadataAutoDraft = metadataAutoDraft?.portableCopy()
         if !includeMetadata { result.metadataAutomation = nil }
         return result
     }
@@ -529,6 +530,7 @@ extension SyncJob {
         result.left = left.preparedForImport()
         result.right = right.preparedForImport()
         result.processedFolder = processedFolder?.preparedForImport()
+        result.metadataAutoDraft = metadataAutoDraft?.preparedForImport()
         result.isEnabled = false
         result.startOnAppLaunch = false
         return result

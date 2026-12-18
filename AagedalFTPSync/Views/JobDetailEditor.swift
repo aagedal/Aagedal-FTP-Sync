@@ -14,13 +14,18 @@ struct JobDetailEditor: View {
     @State private var saveConfirmation = false
     @State private var showMetadataAudit = false
     @State private var showSyncFailureHistory = false
-    @State private var showProcessedFolderPicker = false
-    @State private var processedFolderError: String?
+    @State private var activeFolderPicker: FolderPickerTarget?
+    @State private var folderPickerError: (title: String, message: String)?
     @State private var showCredentialLoadError = false
     @State private var selectedSettingsTab: SettingsTab = .serverAndSync
 
+    private enum FolderPickerTarget {
+        case processedFolder
+        case autoEditedFolder
+    }
+
     private enum SettingsTab: Hashable {
-        case serverAndSync, metadata, metadataSync, files
+        case serverAndSync, metadata, metadataSync, processing, files
     }
 
     private var draft: SyncJob {
@@ -34,6 +39,7 @@ struct JobDetailEditor: View {
                 Text("Server & Sync").tag(SettingsTab.serverAndSync)
                 Text("Metadata").tag(SettingsTab.metadata)
                 Text("Metadata Sync").tag(SettingsTab.metadataSync)
+                Text("Processing").tag(SettingsTab.processing)
                 Text("File Filtering & Deletion").tag(SettingsTab.files)
             }
             .pickerStyle(.segmented)
@@ -65,6 +71,7 @@ struct JobDetailEditor: View {
                         MetadataCalendarSettingsView(fixedJobID: draft.id, beforeAttachment: { save() })
                             .id(draft.id)
                     }
+                case .processing: processingSettings
                 case .files: fileSettings
                 }
             }
@@ -124,35 +131,49 @@ struct JobDetailEditor: View {
             }
         }
         .fileImporter(
-            isPresented: $showProcessedFolderPicker,
+            isPresented: Binding(
+                get: { activeFolderPicker != nil },
+                set: { if !$0 { activeFolderPicker = nil } }
+            ),
             allowedContentTypes: [.folder],
             allowsMultipleSelection: false
         ) { result in
+            let target = activeFolderPicker
+            activeFolderPicker = nil
             switch result {
             case .success(let urls):
-                guard let url = urls.first else { return }
+                guard let url = urls.first, let target else { return }
                 do {
                     let bookmark = try FolderBookmark.create(for: url)
-                    draft.processedFolder = Endpoint(
+                    let endpoint = Endpoint(
                         kind: .local,
                         localPath: bookmark.resolvedURL.path,
                         bookmark: bookmark.data
                     )
-                    draft.processedFilesLocation = .customFolder
+                    switch target {
+                    case .processedFolder:
+                        draft.processedFolder = endpoint
+                        draft.processedFilesLocation = .customFolder
+                    case .autoEditedFolder:
+                        draft.metadataAutoDraft?.renderedFolder = endpoint
+                        draft.metadataAutoDraft?.renderedLocation = .customFolder
+                    }
                 } catch {
-                    processedFolderError = "Folder access could not be saved: \(error.localizedDescription)"
+                    let title = target == .autoEditedFolder ? "Auto Edited Folder" : "Processed Folder"
+                    folderPickerError = (title, "Folder access could not be saved: \(error.localizedDescription)")
                 }
             case .failure(let error):
-                processedFolderError = "The processed folder could not be selected: \(error.localizedDescription)"
+                let title = target == .autoEditedFolder ? "Auto Edited Folder" : "Processed Folder"
+                folderPickerError = (title, "The folder could not be selected: \(error.localizedDescription)")
             }
         }
-        .alert("Processed Folder", isPresented: Binding(
-            get: { processedFolderError != nil },
-            set: { if !$0 { processedFolderError = nil } }
+        .alert(folderPickerError?.title ?? "Folder", isPresented: Binding(
+            get: { folderPickerError != nil },
+            set: { if !$0 { folderPickerError = nil } }
         )) {
-            Button("OK") { processedFolderError = nil }
+            Button("OK") { folderPickerError = nil }
         } message: {
-            Text(processedFolderError ?? "")
+            Text(folderPickerError?.message ?? "")
         }
         .alert("Saved Passwords", isPresented: $showCredentialLoadError) {
             Button("Retry") { session.loadCredentials(using: store) }
@@ -402,33 +423,169 @@ struct JobDetailEditor: View {
                 .accessibilityIdentifier("open-people-library-settings")
             }
 
+            Section("After metadata") {
+                Toggle(
+                    "Move successfully tagged source files to a processed folder",
+                    isOn: processedFolderEnabledBinding
+                )
+
+                if draft.movesProcessedFiles {
+                    Picker("Processed files location", selection: processedFilesLocationBinding) {
+                        ForEach(ProcessedFilesLocation.allCases) { location in
+                            Text(location.title).tag(location)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    switch draft.effectiveProcessedFilesLocation {
+                    case .customFolder:
+                        LabeledContent("Processed folder") {
+                            HStack {
+                                Text(customProcessedFolderPath)
+                                    .foregroundStyle(draft.processedFolder?.localPath.isEmpty == false ? .primary : .secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Button("Choose…") { activeFolderPicker = .processedFolder }
+                            }
+                        }
+                    case .processedSubfolder:
+                        LabeledContent("Main folder") {
+                            Text(draft.destinationEndpoint?.localPath.isEmpty == false
+                                ? draft.destinationEndpoint?.localPath ?? "Not selected"
+                                : "Not selected")
+                                .foregroundStyle(draft.destinationEndpoint?.localPath.isEmpty == false ? .primary : .secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label("Downloads: Synced Files", systemImage: "folder")
+                            Label("Processed copies: Processed Files", systemImage: "folder")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Toggle(
+                        "Sort pictures into per Photographer sub-folders",
+                        isOn: sortProcessedFilesByPhotographerBinding
+                    )
+
+                    if currentMetadataAutomation?.isEnabled != true {
+                        Text("These folder preferences will be saved. Files will sync normally and stay at their source until automatic metadata is configured and enabled. Photographer sorting applies only to successfully tagged files.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text("After the synced and processed copies are verified, the original is removed from its source. Metadata skips, failures, and processed-file collisions leave the source untouched.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LabeledContent("Post-processing") {
+                        Text("Keep source files in place").foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var processingSettings: some View {
+        Form {
             Section("Auto draft editing") {
                 Toggle("Auto-draft incoming photos", isOn: autoDraftEnabledBinding)
                     .disabled(draft.metadataAutoDraft == nil && !hasLocalOneWayTarget)
                     .accessibilityIdentifier("auto-draft-enabled")
 
                 if let autoDraft = draft.metadataAutoDraft {
-                    Picker("Mode", selection: autoDraftModeBinding) {
-                        ForEach(AutoDevelopDraftMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
+                    Picker("Output", selection: autoDraftOutputModeBinding) {
+                        ForEach(AutoDraftOutputMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .accessibilityIdentifier("auto-draft-mode")
+                    .accessibilityIdentifier("auto-draft-output-mode")
 
-                    Text(autoDraft.mode == .fast
-                        ? "Fast mode runs a sub-second algorithmic solver for white balance, exposure, tone, and saturation."
-                        : "Advanced mode adds Apple Vision foreground/background subject segmentation and scene classification for better white balance and exposure balance.")
+                    Text(autoDraft.outputMode.summary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     Toggle("Face-aware exposure", isOn: autoDraftFaceDetectionBinding)
                         .accessibilityIdentifier("auto-draft-face-detection")
 
-                    Text("Writes non-destructive Camera Raw (XMP) draft edits that open directly in Bridge, Camera Raw, Lightroom, and Photo Agent. Existing Camera Raw edits are always preserved.")
+                    Text("Uses Aagedal Photo Agent's face-aware solver for white balance (including vectorscope skin-tone tint), exposure, contrast, tone, and saturation. Existing manual Camera Raw edits are always preserved.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else if !hasLocalOneWayTarget {
+                    Text("Automatic draft editing is available for one-way jobs whose destination is a local folder.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Automatically balances white balance, exposure, tone, and saturation for incoming unedited photos — either as non-destructive Camera Raw XMP, rendered edited JPEGs, or both.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
+            if let autoDraft = draft.metadataAutoDraft, autoDraft.rendersEditedCopies {
+                Section("Auto Edited JPEG output") {
+                    Picker("Save rendered photos to", selection: autoDraftRenderedLocationBinding) {
+                        ForEach(AutoDraftRenderedLocation.allCases) { location in
+                            Text(location.title).tag(location)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("auto-draft-rendered-location")
+
+                    switch autoDraft.renderedLocation {
+                    case .autoEditedSubfolder:
+                        LabeledContent("Output folder") {
+                            Text(draft.autoEditedDisplayPath ?? "Destination / \(ManagedOutputFolder.autoEdited.directoryName)")
+                                .foregroundStyle(draft.autoEditedDisplayPath != nil ? .primary : .secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    case .customFolder:
+                        LabeledContent("Custom folder") {
+                            HStack {
+                                Text(customAutoEditedFolderPath)
+                                    .foregroundStyle(autoDraft.renderedFolder?.localPath.isEmpty == false ? .primary : .secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Button("Choose…") { activeFolderPicker = .autoEditedFolder }
+                                    .accessibilityIdentifier("auto-draft-choose-folder")
+                            }
+                        }
+                    }
+
+                    LabeledContent("JPEG quality") {
+                        HStack {
+                            Slider(
+                                value: autoDraftJPEGQualityBinding,
+                                in: Double(MetadataAutoDraftSettings.minimumJPEGQuality)...Double(MetadataAutoDraftSettings.maximumJPEGQuality)
+                            )
+                            .frame(width: 200)
+                            Text("\(autoDraft.jpegQuality)%")
+                                .monospacedDigit()
+                                .frame(width: 44, alignment: .trailing)
+                        }
+                    }
+                    .accessibilityIdentifier("auto-draft-jpeg-quality")
+
+                    Picker("Max resolution", selection: autoDraftMaxLongEdgeBinding) {
+                        ForEach(autoDraftMaxLongEdgeChoices, id: \.self) { edge in
+                            Text(edge == 0 ? "Original" : "\(edge) px long edge").tag(edge)
+                        }
+                    }
+                    .accessibilityIdentifier("auto-draft-max-long-edge")
+
+                    Text("Renders sRGB JPEGs with Aagedal Photo Agent's Metal develop pipeline and copies EXIF, IPTC, and XMP metadata (including scheduled metadata, geocoding, and recognized people).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let autoDraft = draft.metadataAutoDraft {
+                Section("Photographers") {
                     let photographers = autoDraftKnownPhotographers
                     if !photographers.isEmpty {
                         let enabledCount = photographers.filter { !autoDraft.isExcluded(photographer: $0) }.count
@@ -468,77 +625,6 @@ struct JobDetailEditor: View {
                         Text("Add photographers in Settings → Photographers or Metadata Programming to turn off auto draft per photographer.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    }
-                } else if !hasLocalOneWayTarget {
-                    Text("Automatic draft editing is available for one-way jobs whose destination is a local folder.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("When enabled, automatically writes first-draft Camera Raw white balance, exposure, tone, and saturation settings for incoming unedited photos.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("After metadata") {
-                Toggle(
-                    "Move successfully tagged source files to a processed folder",
-                    isOn: processedFolderEnabledBinding
-                )
-
-                if draft.movesProcessedFiles {
-                    Picker("Processed files location", selection: processedFilesLocationBinding) {
-                        ForEach(ProcessedFilesLocation.allCases) { location in
-                            Text(location.title).tag(location)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    switch draft.effectiveProcessedFilesLocation {
-                    case .customFolder:
-                        LabeledContent("Processed folder") {
-                            HStack {
-                                Text(customProcessedFolderPath)
-                                    .foregroundStyle(draft.processedFolder?.localPath.isEmpty == false ? .primary : .secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Button("Choose…") { showProcessedFolderPicker = true }
-                            }
-                        }
-                    case .processedSubfolder:
-                        LabeledContent("Main folder") {
-                            Text(draft.destinationEndpoint?.localPath.isEmpty == false
-                                ? draft.destinationEndpoint?.localPath ?? "Not selected"
-                                : "Not selected")
-                                .foregroundStyle(draft.destinationEndpoint?.localPath.isEmpty == false ? .primary : .secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        VStack(alignment: .leading, spacing: 3) {
-                            Label("Downloads: Synced Files", systemImage: "folder")
-                            Label("Processed copies: Processed Files", systemImage: "folder")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-
-                    Toggle(
-                        "Sort pictures into per Photographer sub-folders",
-                        isOn: sortProcessedFilesByPhotographerBinding
-                    )
-
-                    if currentMetadataAutomation?.isEnabled != true {
-                        Text("These folder preferences will be saved. Files will sync normally and stay at their source until automatic metadata is configured and enabled. Photographer sorting applies only to successfully tagged files.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Text("After the synced and processed copies are verified, the original is removed from its source. Metadata skips, failures, and processed-file collisions leave the source untouched.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    LabeledContent("Post-processing") {
-                        Text("Keep source files in place").foregroundStyle(.secondary)
                     }
                 }
             }
@@ -915,14 +1001,72 @@ struct JobDetailEditor: View {
         )
     }
 
-    private var autoDraftModeBinding: Binding<AutoDevelopDraftMode> {
+    private var autoDraftOutputModeBinding: Binding<AutoDraftOutputMode> {
         Binding(
-            get: { draft.metadataAutoDraft?.mode ?? .fast },
-            set: { mode in
+            get: { draft.metadataAutoDraft?.outputMode ?? .xmpOnly },
+            set: { outputMode in
                 guard draft.metadataAutoDraft != nil else { return }
-                draft.metadataAutoDraft?.mode = mode
+                draft.metadataAutoDraft?.outputMode = outputMode
+                if outputMode.rendersEditedCopies,
+                   draft.metadataAutoDraft?.renderedLocation == .customFolder,
+                   draft.metadataAutoDraft?.renderedFolder == nil {
+                    draft.metadataAutoDraft?.renderedFolder = .local
+                    activeFolderPicker = .autoEditedFolder
+                }
             }
         )
+    }
+
+    private var autoDraftRenderedLocationBinding: Binding<AutoDraftRenderedLocation> {
+        Binding(
+            get: { draft.metadataAutoDraft?.renderedLocation ?? .autoEditedSubfolder },
+            set: { location in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.renderedLocation = location
+                if location == .customFolder, draft.metadataAutoDraft?.renderedFolder == nil {
+                    draft.metadataAutoDraft?.renderedFolder = .local
+                    activeFolderPicker = .autoEditedFolder
+                }
+            }
+        )
+    }
+
+    private var autoDraftJPEGQualityBinding: Binding<Double> {
+        Binding(
+            get: { Double(draft.metadataAutoDraft?.jpegQuality ?? MetadataAutoDraftSettings.defaultJPEGQuality) },
+            set: { value in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.jpegQuality = min(
+                    max(Int(value.rounded()), MetadataAutoDraftSettings.minimumJPEGQuality),
+                    MetadataAutoDraftSettings.maximumJPEGQuality
+                )
+            }
+        )
+    }
+
+    private var autoDraftMaxLongEdgeBinding: Binding<Int> {
+        Binding(
+            get: { draft.metadataAutoDraft?.maxLongEdge ?? 0 },
+            set: { value in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.maxLongEdge = value == 0 ? nil : value
+            }
+        )
+    }
+
+    private var autoDraftMaxLongEdgeChoices: [Int] {
+        var choices = MetadataAutoDraftSettings.maxLongEdgePresets.map { $0 ?? 0 }
+        if let custom = draft.metadataAutoDraft?.maxLongEdge, !choices.contains(custom) {
+            choices.append(custom)
+        }
+        return choices
+    }
+
+    private var customAutoEditedFolderPath: String {
+        guard let path = draft.metadataAutoDraft?.renderedFolder?.localPath, !path.isEmpty else {
+            return "Not selected"
+        }
+        return path
     }
 
     private var autoDraftFaceDetectionBinding: Binding<Bool> {
@@ -1009,7 +1153,7 @@ struct JobDetailEditor: View {
                 draft.processedFilesLocation = location
                 if location == .customFolder, draft.processedFolder == nil {
                     draft.processedFolder = .local
-                    showProcessedFolderPicker = true
+                    activeFolderPicker = .processedFolder
                 }
             }
         )

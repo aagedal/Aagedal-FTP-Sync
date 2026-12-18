@@ -153,8 +153,12 @@ struct ConfigurationTransferCoordinator {
             throw AppError.invalidConfiguration("The package contains the same server profile more than once.")
         }
         let referencedProfileIDs = Set(transfer.jobs.flatMap { job in
-            [job.left.serverProfileID, job.right.serverProfileID, job.processedFolder?.serverProfileID]
-                .compactMap { $0 }
+            [
+                job.left.serverProfileID,
+                job.right.serverProfileID,
+                job.processedFolder?.serverProfileID,
+                job.metadataAutoDraft?.renderedFolder?.serverProfileID,
+            ].compactMap { $0 }
         })
         guard Set(sourceProfileIDs).isSubset(of: referencedProfileIDs) else {
             throw AppError.invalidConfiguration(

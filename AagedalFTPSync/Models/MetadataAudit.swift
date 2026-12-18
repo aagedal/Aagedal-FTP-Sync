@@ -521,6 +521,14 @@ struct MetadataProcessingFingerprint: Codable, Equatable, Sendable {
             canonical.append("auto-draft-v1")
             canonical.append(autoDraft.mode.rawValue)
             canonical.append(autoDraft.useFaceDetection)
+            if autoDraft.outputMode != .xmpOnly {
+                canonical.append("auto-draft-render-v1")
+                canonical.append(autoDraft.outputMode.rawValue)
+                canonical.append(autoDraft.renderedLocation.rawValue)
+                canonical.append(autoDraft.renderedFolder?.localPath)
+                canonical.append(String(autoDraft.jpegQuality))
+                canonical.append(autoDraft.maxLongEdge.map(String.init))
+            }
         }
         return canonical.finalize()
     }

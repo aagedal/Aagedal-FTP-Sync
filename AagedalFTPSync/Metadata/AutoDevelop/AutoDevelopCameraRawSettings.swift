@@ -21,8 +21,17 @@ struct AutoDevelopCameraRawSettings: Codable, Hashable, Sendable {
     var vibrance: Int?
     var hasSettings: Bool?
     var hdrEditMode: Int?
-    /// Render-time flag only (never persisted). True for scene-referred RAW decodes with headroom > 1.0.
+    /// Render-time flags only (never persisted).
     var sourceHasHDRHeadroom: Bool?
+    var asShotNeutralTemperature: Double?
+    var asShotNeutralTint: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case version, processVersion, whiteBalance, temperature, tint
+        case incrementalTemperature, incrementalTint
+        case exposure2012, contrast2012, highlights2012, shadows2012, whites2012, blacks2012
+        case saturation, vibrance, hasSettings, hdrEditMode
+    }
 
     var hasDevelopAdjustments: Bool {
         let hasNonAsShotWhiteBalance = whiteBalance.map {
@@ -265,5 +274,20 @@ struct AutoDevelopToneCurveGenerator: Sendable {
         let t = min((x - 0.7) / 0.9, 1.0)
         let u = t - 1.0
         return 1.0 + 0.3 * u * u * u
+    }
+
+    /// Samples the LUT at 5 evenly-spaced points in [0, 1] for CIToneCurve fallback approximation.
+    static func sampleForToneCurve(_ lut: [Float]) -> [(x: CGFloat, y: CGFloat)] {
+        let range = domainMax - domainMin
+
+        return [Float(0.0), 0.25, 0.5, 0.75, 1.0].map { x in
+            let t = (x - domainMin) / range
+            let fIndex = t * Float(lutSize - 1)
+            let i0 = min(max(Int(fIndex), 0), lutSize - 2)
+            let i1 = i0 + 1
+            let frac = fIndex - Float(i0)
+            let y = lut[i0] * (1.0 - frac) + lut[i1] * frac
+            return (x: CGFloat(x), y: CGFloat(y))
+        }
     }
 }

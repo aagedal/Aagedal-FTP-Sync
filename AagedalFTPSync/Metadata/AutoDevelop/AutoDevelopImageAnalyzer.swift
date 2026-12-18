@@ -7,17 +7,26 @@ import ImageIO
 struct ResolvedAutoDraftChanges: Equatable, Sendable {
     let settings: AutoDevelopCameraRawSettings
     let usesIncrementalWhiteBalance: Bool
+    let asShotNeutralTemperature: Double
+    let asShotNeutralTint: Double
+    let sourceHasHDRHeadroom: Bool
     let summary: String
     let reviewReasons: [String]
 
     init(
         settings: AutoDevelopCameraRawSettings,
         usesIncrementalWhiteBalance: Bool,
+        asShotNeutralTemperature: Double = 6_500,
+        asShotNeutralTint: Double = 0,
+        sourceHasHDRHeadroom: Bool = false,
         summary: String,
         reviewReasons: [String] = []
     ) {
         self.settings = settings
         self.usesIncrementalWhiteBalance = usesIncrementalWhiteBalance
+        self.asShotNeutralTemperature = asShotNeutralTemperature
+        self.asShotNeutralTint = asShotNeutralTint
+        self.sourceHasHDRHeadroom = sourceHasHDRHeadroom
         self.summary = summary
         self.reviewReasons = reviewReasons
     }
@@ -29,8 +38,8 @@ struct ResolvedAutoDraftChanges: Equatable, Sendable {
 /// in memory, mirroring Photo Agent's `DevelopSourceDecodeService` + `AutoDevelopBatchService`.
 actor AutoDevelopImageAnalyzer {
     static let shared = AutoDevelopImageAnalyzer()
-    static let dependencyRevision = "photo-agent-auto-draft-v1"
-    static let analysisMaxPixelSize: CGFloat = 1_024
+    static let dependencyRevision = "photo-agent-auto-draft-v2"
+    static let analysisMaxPixelSize: CGFloat = 1_280
 
     nonisolated let executionQueue: DispatchSerialQueue
     nonisolated var unownedExecutor: UnownedSerialExecutor {
@@ -63,12 +72,14 @@ actor AutoDevelopImageAnalyzer {
                 throw AppError.invalidConfiguration("Could not decode image for automatic draft editing.")
             }
 
+            // Coerce any previously saved `.advanced` mode to standard Fast Auto Draft,
+            // matching Aagedal Photo Agent 3.0.0-beta.7.
             let options = AutoDevelopDraftOptions(
                 adjustWhiteBalance: true,
                 adjustTone: true,
                 adjustColor: true,
                 useFaceDetection: settings.useFaceDetection,
-                mode: settings.mode
+                mode: .fast
             )
             let result = draftService.generateDraft(
                 for: loaded.image,
@@ -81,13 +92,18 @@ actor AutoDevelopImageAnalyzer {
                 throw AppError.invalidConfiguration("Could not compute automatic draft adjustments for this image.")
             }
 
-            guard result.settings.hasDevelopAdjustments else {
+            // When rendering edited copies is enabled, return the result even when the photo is
+            // already balanced so the Auto Edited folder receives a complete set of photos.
+            guard result.settings.hasDevelopAdjustments || settings.rendersEditedCopies else {
                 return nil
             }
 
             return ResolvedAutoDraftChanges(
                 settings: result.settings,
                 usesIncrementalWhiteBalance: loaded.context.usesIncrementalWhiteBalance,
+                asShotNeutralTemperature: loaded.context.asShotNeutralTemperature,
+                asShotNeutralTint: loaded.context.asShotNeutralTint,
+                sourceHasHDRHeadroom: loaded.context.sourceHasHDRHeadroom,
                 summary: result.diagnostics.summaryNotice,
                 reviewReasons: result.diagnostics.reviewReasons
             )
@@ -135,21 +151,14 @@ actor AutoDevelopImageAnalyzer {
         }
     }
 
-    private static func decodeRAW(
+    static func decodeRAW(
         from url: URL,
-        maxPixelSize: CGFloat,
+        maxPixelSize: CGFloat?,
         orientation: Int
     ) throws -> (image: CIImage, neutralTemperature: Float, neutralTint: Float)? {
         try Task.checkCancellation()
         guard let filter = CIRAWFilter(imageURL: url) else { return nil }
-        filter.isDraftModeEnabled = false
-        filter.extendedDynamicRangeAmount = 2.0
-        if let cgOrientation = CGImagePropertyOrientation(rawValue: UInt32(orientation)) {
-            filter.orientation = cgOrientation
-        }
-        if let longestSide = nativeLongestSide(of: url), longestSide > maxPixelSize * 1.5 {
-            filter.scaleFactor = Float(maxPixelSize / longestSide)
-        }
+        let longestSide = nativeLongestSide(of: url)
 
         let supported = filter.supportedDecoderVersions
         let orderedRawValues = supported
@@ -165,6 +174,20 @@ actor AutoDevelopImageAnalyzer {
             if let candidate {
                 filter.decoderVersion = candidate
             }
+            // Configure decoder-version-dependent parameters AFTER selecting decoderVersion,
+            // because mutating CIRAWFilter.decoderVersion can reset defaults such as
+            // extendedDynamicRangeAmount, scaleFactor, and orientation.
+            filter.isDraftModeEnabled = false
+            if let cgOrientation = CGImagePropertyOrientation(rawValue: UInt32(orientation)) {
+                filter.orientation = cgOrientation
+            }
+            if let maxPixelSize, let longestSide, longestSide > maxPixelSize * 1.5 {
+                filter.scaleFactor = Float(maxPixelSize / longestSide)
+            } else {
+                filter.scaleFactor = 1.0
+            }
+            filter.extendedDynamicRangeAmount = 2.0
+
             let temperature = filter.neutralTemperature
             let tint = filter.neutralTint
             guard temperature.isFinite, temperature > 0, tint.isFinite,
@@ -174,7 +197,9 @@ actor AutoDevelopImageAnalyzer {
             guard extent.width.isFinite, extent.height.isFinite, extent.width > 0, extent.height > 0,
                   extent.width < Double(Int.max), extent.height < Double(Int.max),
                   Double(temperature) < Double(Int.max), abs(Double(tint)) < Double(Int.max) else { continue }
-            output = downsampleIfNeeded(output, maxPixelSize: maxPixelSize)
+            if let maxPixelSize {
+                output = downsampleIfNeeded(output, maxPixelSize: maxPixelSize)
+            }
             return (output, temperature, tint)
         }
         return nil
@@ -202,7 +227,7 @@ actor AutoDevelopImageAnalyzer {
         return downsampleIfNeeded(ciImage, maxPixelSize: maxPixelSize)
     }
 
-    private static func downsampleIfNeeded(_ image: CIImage, maxPixelSize: CGFloat) -> CIImage {
+    static func downsampleIfNeeded(_ image: CIImage, maxPixelSize: CGFloat) -> CIImage {
         let extent = image.extent
         let longestSide = max(extent.width, extent.height)
         guard longestSide > maxPixelSize * 1.5, longestSide.isFinite else { return image }
@@ -210,16 +235,21 @@ actor AutoDevelopImageAnalyzer {
         return image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
     }
 
-    private static func nativeLongestSide(of url: URL) -> CGFloat? {
+    static func nativePixelSize(of url: URL) -> CGSize? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let pw = props[kCGImagePropertyPixelWidth] as? Int,
               let ph = props[kCGImagePropertyPixelHeight] as? Int,
               pw > 0, ph > 0 else { return nil }
-        return CGFloat(max(pw, ph))
+        return CGSize(width: pw, height: ph)
     }
 
-    private static func fileEXIFOrientation(at url: URL) -> Int {
+    static func nativeLongestSide(of url: URL) -> CGFloat? {
+        guard let size = nativePixelSize(of: url) else { return nil }
+        return max(size.width, size.height)
+    }
+
+    static func fileEXIFOrientation(at url: URL) -> Int {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             return 1

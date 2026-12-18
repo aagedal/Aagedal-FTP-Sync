@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.2.0 — 2026-12-18
+
+- Update the **Auto Draft** algorithm to match Aagedal Photo Agent:
+  - Add face-guided vectorscope skin-tone `Tint` refinement to reduce green/magenta casts on portraits while leaving balanced skin untouched.
+  - Expand `Blacks` (`±15`), add black-floor protection on face shadow lifts, and recover mid-tone `Contrast` after Highlights/Shadows adjustments.
+  - Improve smaller high-confidence face detection on a 1,280 px Vision working image and fix `CIRAWFilter` `decoderVersion` initialization order for RAW analysis and rendering.
+  - Standardize on the streamlined single Auto Draft engine (hiding the legacy Fast/Advanced picker while keeping saved jobs compatible).
+- Port the **Aagedal Photo Agent Metal renderer** (`AutoDevelopEdit.metal` / `AutoDevelopImageRenderer`) to save rendered **Auto Edited** sRGB JPEG copies during sync and local reprocessing:
+  - Choose per-job output mode: **XMP only**, **XMP + Rendered JPEG**, or **Rendered JPEG only** (leaving synced originals free of Camera Raw XMP edits).
+  - Save rendered JPEGs either into a managed **`Auto Edited`** sub-folder inside the destination or into a separate **Custom Folder**, with configurable JPEG quality (`50–100%`, default `92%`) and optional max long-edge resolution limit (`Original`, `4096`, `3000`, `2048`, `1600`, or `1200` px).
+  - Preserve EXIF, IPTC, and XMP metadata (including RAW sidecars), stamp `crs:AlreadyApplied="True"` and `xmp:CreatorTool`, disambiguate RAW+JPEG pairs (`<stem>_<EXT>.jpg`), and keep `"Auto Edited"` isolated from sync listings and previews.
+- Move Auto Draft settings into a dedicated **Processing** tab in Sync Job Settings for easier discovery.
+
 ## 3.1.2 — 2026-12-18
 
 - Fix manual **Reprocess** button reliability on active sync jobs:
