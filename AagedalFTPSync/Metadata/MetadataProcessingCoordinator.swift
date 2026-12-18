@@ -101,6 +101,8 @@ struct MetadataProcessingResult: Equatable, Sendable {
     let recognitionDependencyRevisions: [String: String]
     var voiceMemoNote: String? = nil
     var voiceMemoDependencyRevisions: [String: String] = [:]
+    var autoDraftNote: String? = nil
+    var autoDraftDependencyRevisions: [String: String] = [:]
 
     init(changes: ResolvedMetadataChanges, context: MetadataTemplateContext?,
          fields: [MetadataWritableField: MetadataProcessingFieldOutcome],
@@ -128,6 +130,7 @@ struct MetadataProcessingResult: Equatable, Sendable {
     var hasProposedChanges: Bool {
         fields.values.contains(.proposed) || places.values.contains(.proposed)
             || !(changes.faceNames?.names.isEmpty ?? true)
+            || changes.autoDraft != nil
     }
 
     /// This means resolution is complete, not that a write/publication succeeded.
@@ -160,7 +163,9 @@ struct MetadataProcessingResult: Equatable, Sendable {
                 gpsPosition: changes.gpsPosition,
                 existingFieldPolicy: changes.existingFieldPolicy,
                 places: changes.places,
-                faceNames: faceNames, descriptionBaseline: changes.descriptionBaseline
+                faceNames: faceNames,
+                autoDraft: changes.autoDraft,
+                descriptionBaseline: changes.descriptionBaseline
             ),
             context: context,
             fields: fields,
@@ -173,6 +178,43 @@ struct MetadataProcessingResult: Equatable, Sendable {
             recognitionEvidence: evidence,
             recognitionDependencyRevisions: dependencyRevisions
         )
+    }
+
+    func addingAutoDraft(
+        _ autoDraft: ResolvedAutoDraftChanges?,
+        note: String?,
+        dependencyRevisions: [String: String]
+    ) -> Self {
+        var copy = Self(
+            changes: .init(
+                headline: changes.headline,
+                description: changes.description,
+                keywords: changes.keywords,
+                creator: changes.creator,
+                copyright: changes.copyright,
+                gpsPosition: changes.gpsPosition,
+                existingFieldPolicy: changes.existingFieldPolicy,
+                places: changes.places,
+                faceNames: changes.faceNames,
+                autoDraft: autoDraft,
+                descriptionBaseline: changes.descriptionBaseline
+            ),
+            context: context,
+            fields: fields,
+            coordinateResolution: coordinateResolution,
+            geocoding: geocoding,
+            geocodingLocaleIdentifier: geocodingLocaleIdentifier,
+            geocodingProviderIdentity: geocodingProviderIdentity,
+            geofenceMatched: geofenceMatched,
+            places: places,
+            recognitionEvidence: recognitionEvidence,
+            recognitionDependencyRevisions: recognitionDependencyRevisions
+        )
+        copy.voiceMemoNote = voiceMemoNote
+        copy.voiceMemoDependencyRevisions = voiceMemoDependencyRevisions
+        copy.autoDraftNote = note
+        copy.autoDraftDependencyRevisions = dependencyRevisions
+        return copy
     }
 }
 
@@ -253,6 +295,8 @@ enum MetadataProcessingCoordinator {
         service: MetadataGeocodingService? = nil, services: MetadataProcessingServices = .shared,
         faceRecognition: MetadataFaceRecognitionSettings? = nil,
         faceRecognitionContext: MetadataFaceRecognitionContext? = nil,
+        autoDraft: MetadataAutoDraftSettings? = nil,
+        matchedPhotographer: PhotographerProfile? = nil,
         voiceMemoURL: URL? = nil, voiceMemoIssue: String? = nil,
         fileURL: URL, relativePath: String,
         processingDate: Date, processingTimeZone: TimeZone
@@ -351,6 +395,24 @@ enum MetadataProcessingCoordinator {
         }
         result.voiceMemoNote = memoNote
         if let memo { result.voiceMemoDependencyRevisions = ["voice-memo": memo.revision] }
+        if let autoDraft,
+           MetadataProcessingServices.autoDraftApplies(
+               to: relativePath,
+               settings: autoDraft,
+               matchedPhotographer: matchedPhotographer
+           ) {
+            try Task.checkCancellation()
+            if try MetadataWriter.hasExistingCameraRawDevelopSettings(at: fileURL, relativePath: relativePath) {
+                result.autoDraftNote = "Auto Draft skipped: existing Camera Raw edits preserved."
+            } else {
+                let solved = try await services.analyzeAutoDraft(fileURL, relativePath, autoDraft)
+                result = result.addingAutoDraft(
+                    solved,
+                    note: solved?.summary ?? "Auto Draft: photo already balanced; no adjustments needed.",
+                    dependencyRevisions: ["auto-draft": AutoDevelopImageAnalyzer.dependencyRevision]
+                )
+            }
+        }
         return result
     }
 

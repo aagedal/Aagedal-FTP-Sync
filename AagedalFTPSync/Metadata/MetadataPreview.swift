@@ -122,11 +122,15 @@ enum MetadataPreviewService {
             .isSymbolicLinkKey,
             .contentModificationDateKey,
         ]
+        var enumerationOptions: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+        if filter.ignoresSubfolders {
+            enumerationOptions.insert(.skipsSubdirectoryDescendants)
+        }
         var enumerationError: Error?
         guard let enumerator = fileManager.enumerator(
             at: root,
             includingPropertiesForKeys: Array(keys),
-            options: [.skipsPackageDescendants],
+            options: enumerationOptions,
             errorHandler: { _, error in
                 enumerationError = error
                 return false
@@ -324,9 +328,13 @@ enum MetadataPreviewService {
             throw AppError.invalidConfiguration("Choose a local folder to preview.")
         }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        var enumerationOptions: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+        if filter.ignoresSubfolders {
+            enumerationOptions.insert(.skipsSubdirectoryDescendants)
+        }
         var enumerationError: Error?
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
-            options: [.skipsPackageDescendants], errorHandler: { _, error in enumerationError = error; return false }) else {
+            options: enumerationOptions, errorHandler: { _, error in enumerationError = error; return false }) else {
             throw AppError.folderPermissionLost("Could not read the preview folder.")
         }
         var items: [MetadataPreviewItem] = []

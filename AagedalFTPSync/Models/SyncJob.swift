@@ -78,10 +78,17 @@ struct FileFilter: Codable, Hashable, Sendable {
     var excludedFilenamePrefixes: String? = nil
     var excludedFilenameSuffixes: String? = nil
     var ignoreAFTPSyncUploads: Bool? = nil
+    // Optional so jobs and export packages saved earlier keep syncing sub-folders.
+    var ignoreSubfolders: Bool? = nil
 
     var ignoresAFTPSyncUploads: Bool {
         get { ignoreAFTPSyncUploads ?? false }
         set { ignoreAFTPSyncUploads = newValue }
+    }
+
+    var ignoresSubfolders: Bool {
+        get { ignoreSubfolders ?? false }
+        set { ignoreSubfolders = newValue ? true : nil }
     }
 
     var usesMetadataProgrammingPhotographers: Bool {
@@ -96,6 +103,7 @@ struct FileFilter: Codable, Hashable, Sendable {
     }
 
     func includesFilename(path: String) -> Bool {
+        if ignoresSubfolders, path.contains("/") { return false }
         let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension.uppercased()
         if ignoresAFTPSyncUploads, stem.hasSuffix(UploadNaming.standardSuffix.uppercased()) { return false }
         if filenameValues(excludedFilenamePrefixes).contains(where: { stem.hasPrefix($0) }) { return false }
@@ -154,6 +162,7 @@ extension FileFilter {
         case preset, customExtensions, includeHiddenFiles, recentHours
         case photographerInitials, useMetadataProgrammingPhotographers
         case excludedFilenamePrefixes, excludedFilenameSuffixes, ignoreAFTPSyncUploads
+        case ignoreSubfolders
     }
 
     init(from decoder: Decoder) throws {
@@ -167,6 +176,7 @@ extension FileFilter {
         excludedFilenamePrefixes = try container.decodeIfPresent(String.self, forKey: .excludedFilenamePrefixes)
         excludedFilenameSuffixes = try container.decodeIfPresent(String.self, forKey: .excludedFilenameSuffixes)
         ignoreAFTPSyncUploads = try container.decodeIfPresent(Bool.self, forKey: .ignoreAFTPSyncUploads)
+        ignoreSubfolders = try container.decodeIfPresent(Bool.self, forKey: .ignoreSubfolders)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -180,6 +190,7 @@ extension FileFilter {
         try container.encodeIfPresent(excludedFilenamePrefixes, forKey: .excludedFilenamePrefixes)
         try container.encodeIfPresent(excludedFilenameSuffixes, forKey: .excludedFilenameSuffixes)
         try container.encodeIfPresent(ignoreAFTPSyncUploads, forKey: .ignoreAFTPSyncUploads)
+        try container.encodeIfPresent(ignoreSubfolders, forKey: .ignoreSubfolders)
     }
 }
 
@@ -367,6 +378,9 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
     // Optional absence stays off. Model, library and acceptance policy are
     // validated runtime dependencies rather than portable job settings.
     var metadataFaceRecognition: MetadataFaceRecognitionSettings? = nil
+    // Optional absence stays off. Writes non-destructive Camera Raw (crs:) draft
+    // adjustments when no existing develop edits are present.
+    var metadataAutoDraft: MetadataAutoDraftSettings? = nil
 
     var requiresVersion3MetadataConfiguration: Bool {
         metadataGeocoding != nil || metadataFaceRecognition != nil
@@ -391,6 +405,40 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
         guard target.kind == .local else {
             throw MetadataFaceRecognitionSettingsError.requiresLocalDestination
         }
+    }
+
+    func validateMetadataAutoDraftContext() throws {
+        guard metadataAutoDraft != nil else { return }
+        guard direction != .bidirectional else {
+            throw MetadataAutoDraftSettingsError.requiresOneWayJob
+        }
+        let target = direction == .leftToRight ? right : left
+        guard target.kind == .local else {
+            throw MetadataAutoDraftSettingsError.requiresLocalDestination
+        }
+    }
+
+    /// Resolves the longest-prefix matching photographer across job-local metadata
+    /// programming profiles and the shared photographer library (job profile wins by ID).
+    func matchingPhotographer(
+        for relativePath: String,
+        knownPhotographers: [PhotographerProfile] = []
+    ) -> PhotographerProfile? {
+        var byID: [UUID: PhotographerProfile] = [:]
+        for profile in knownPhotographers {
+            byID[profile.id] = profile
+        }
+        for profile in metadataAutomation?.photographers ?? [] {
+            byID[profile.id] = profile
+        }
+        let candidates = byID.values.compactMap { photographer -> (PhotographerProfile, Int)? in
+            guard let length = photographer.matchingPrefixLength(relativePath: relativePath) else { return nil }
+            return (photographer, length)
+        }
+        return candidates.sorted {
+            if $0.1 != $1.1 { return $0.1 > $1.1 }
+            return $0.0.id.uuidString < $1.0.id.uuidString
+        }.first?.0
     }
 
     var validatedMetadataProcessingTimeZone: TimeZone? {
@@ -618,6 +666,8 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
         catch { return error.localizedDescription }
         do { try validateMetadataFaceRecognitionContext() }
         catch { return error.localizedDescription }
+        do { try validateMetadataAutoDraftContext() }
+        catch { return error.localizedDescription }
         if let metadataAutomation, metadataAutomation.isEnabled {
             guard direction != .bidirectional else {
                 return "Automatic metadata is only available for one-way jobs."
@@ -650,7 +700,7 @@ extension SyncJob {
         case verifyFileSizes, verifyMatchingFileContents, overwriteCaseVariantDownloads
         case uploadNaming, targetCleanup, processedFolder, processedFilesLocation
         case sortProcessedFilesByPhotographer, metadataAutomation, metadataProcessingTimeZoneIdentifier, metadataGeocoding
-        case metadataFaceRecognition
+        case metadataFaceRecognition, metadataAutoDraft
     }
 
     init(from decoder: Decoder) throws {
@@ -698,13 +748,16 @@ extension SyncJob {
         processedFilesLocation = try container.decodeIfPresent(ProcessedFilesLocation.self, forKey: .processedFilesLocation)
         sortProcessedFilesByPhotographer = try container.decodeIfPresent(Bool.self, forKey: .sortProcessedFilesByPhotographer)
         metadataAutomation = try container.decodeIfPresent(MetadataAutomation.self, forKey: .metadataAutomation)
+        metadataAutoDraft = try container.decodeIfPresent(MetadataAutoDraftSettings.self, forKey: .metadataAutoDraft)
         try validateMetadataGeocodingContext()
         try validateMetadataFaceRecognitionContext()
+        try validateMetadataAutoDraftContext()
     }
 
     func encode(to encoder: Encoder) throws {
         try validateMetadataGeocodingContext()
         try validateMetadataFaceRecognitionContext()
+        try validateMetadataAutoDraftContext()
         _ = try validatedMetadataProcessingTimeZone
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
@@ -730,6 +783,7 @@ extension SyncJob {
         try container.encodeIfPresent(metadataProcessingTimeZoneIdentifier, forKey: .metadataProcessingTimeZoneIdentifier)
         try container.encodeIfPresent(metadataGeocoding, forKey: .metadataGeocoding)
         try container.encodeIfPresent(metadataFaceRecognition, forKey: .metadataFaceRecognition)
+        try container.encodeIfPresent(metadataAutoDraft, forKey: .metadataAutoDraft)
     }
 }
 

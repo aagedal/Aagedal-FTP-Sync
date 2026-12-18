@@ -487,6 +487,7 @@ enum MetadataWriter {
             }
         }
         try applyFaceNames(changes.faceNames, metadata: &metadata, xmp: &xmp)
+        applyAutoDraft(changes.autoDraft, to: &xmp)
         metadata.xmp = xmp
         applyGPS(from: changes, to: &metadata)
         let writeWarnings = try metadata.write(to: fileURL)
@@ -521,7 +522,7 @@ enum MetadataWriter {
         let sidecarURL = fileURL.deletingPathExtension().appendingPathExtension("xmp")
         // The new enrichment path must not replace an unreadable existing sidecar.
         var xmp: XMPData
-        if changes.places != nil || !(changes.faceNames?.names.isEmpty ?? true) {
+        if changes.places != nil || !(changes.faceNames?.names.isEmpty ?? true) || changes.autoDraft != nil {
             xmp = try readExistingGeocodingSidecar(at: fileURL) ?? XMPData()
         } else { xmp = (try? XMPSidecar.read(from: sidecarURL)) ?? XMPData() }
         var warnings: [String] = []
@@ -583,6 +584,7 @@ enum MetadataWriter {
                places.countryPolicy == .overwrite || isEmpty(xmp.country) { xmp.country = country }
         }
         applyFaceNames(changes.faceNames, xmp: &xmp)
+        applyAutoDraft(changes.autoDraft, to: &xmp)
         applyGPS(from: changes, to: &xmp)
     }
 
@@ -630,6 +632,7 @@ enum MetadataWriter {
             into: &assessments
         )
         assessFaceNames(changes.faceNames, personInImage: metadata.xmp?.personInImage ?? [], into: &assessments)
+        assessAutoDraft(changes.autoDraft, xmp: metadata.xmp, into: &assessments)
 
         assessPlaces(changes.places, city: [metadata.iptc.city, metadata.xmp?.city],
                      country: [metadata.iptc.countryName, metadata.xmp?.country], into: &assessments)
@@ -664,6 +667,7 @@ enum MetadataWriter {
             into: &assessments
         )
         assessFaceNames(changes.faceNames, personInImage: xmp.personInImage, into: &assessments)
+        assessAutoDraft(changes.autoDraft, xmp: xmp, into: &assessments)
 
         assessPlaces(changes.places, city: [xmp.city], country: [xmp.country], into: &assessments)
         return combinedAssessment(assessments)
@@ -696,6 +700,108 @@ enum MetadataWriter {
     ) {
         guard let changes, !changes.names.isEmpty else { return }
         assessments.append(appendingUnique(changes.names, to: personInImage) == personInImage ? .matches : .willChange)
+    }
+
+    /// Returns `true` when the file (or its RAW XMP sidecar) already carries Camera Raw
+    /// develop adjustments so Auto Draft never overwrites an existing edit.
+    static func hasExistingCameraRawDevelopSettings(at fileURL: URL, relativePath: String) throws -> Bool {
+        let xmp: XMPData?
+        if usesXMPSidecar(for: relativePath) {
+            if let sidecar = try readExistingGeocodingSidecar(at: fileURL) {
+                xmp = sidecar
+            } else {
+                xmp = try? ImageMetadata.read(from: fileURL).xmp
+            }
+        } else {
+            xmp = try ImageMetadata.read(from: fileURL).xmp
+        }
+        guard let xmp else { return false }
+        return hasCameraRawDevelopSettings(in: xmp)
+    }
+
+    static func hasCameraRawDevelopSettings(in xmp: XMPData) -> Bool {
+        func crsValue(_ property: String) -> String? {
+            let value = xmp.simpleValue(namespace: XMPNamespace.crs, property: property)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false ? value : nil
+        }
+        if crsValue("HasSettings")?.lowercased() == "true" { return true }
+        if let wb = crsValue("WhiteBalance"), wb.lowercased() != "as shot" { return true }
+        if let exp = crsValue("Exposure2012").flatMap(Double.init), abs(exp) >= 0.001 { return true }
+        let signedIntProperties = [
+            "Contrast2012", "Highlights2012", "Shadows2012", "Whites2012", "Blacks2012",
+            "Saturation", "Vibrance", "IncrementalTemperature", "IncrementalTint",
+        ]
+        for property in signedIntProperties {
+            if let value = crsValue(property).flatMap(Int.init), value != 0 { return true }
+        }
+        if crsValue("HasSettings")?.lowercased() != "false" {
+            if crsValue("Temperature") != nil || crsValue("Tint") != nil { return true }
+        }
+        return false
+    }
+
+    private static func autoDraftCRSFields(for autoDraft: ResolvedAutoDraftChanges) -> [(property: String, value: String)] {
+        func signedInt(_ value: Int) -> String { value > 0 ? "+\(value)" : "\(value)" }
+        func signedDouble(_ value: Double) -> String {
+            let formatted = String(format: "%.2f", abs(value))
+            if value > 0 { return "+\(formatted)" }
+            if value < 0 { return "-\(formatted)" }
+            return formatted
+        }
+        let s = autoDraft.settings
+        var fields: [(String, String)] = []
+        if let whiteBalance = s.whiteBalance { fields.append(("WhiteBalance", whiteBalance)) }
+        if autoDraft.usesIncrementalWhiteBalance {
+            if let temp = s.incrementalTemperature { fields.append(("IncrementalTemperature", signedInt(temp))) }
+            if let tint = s.incrementalTint { fields.append(("IncrementalTint", signedInt(tint))) }
+        } else {
+            if let temp = s.temperature { fields.append(("Temperature", String(temp))) }
+            if let tint = s.tint { fields.append(("Tint", signedInt(tint))) }
+        }
+        if let exposure = s.exposure2012 { fields.append(("Exposure2012", signedDouble(exposure))) }
+        if let contrast = s.contrast2012 { fields.append(("Contrast2012", signedInt(contrast))) }
+        if let highlights = s.highlights2012 { fields.append(("Highlights2012", signedInt(highlights))) }
+        if let shadows = s.shadows2012 { fields.append(("Shadows2012", signedInt(shadows))) }
+        if let whites = s.whites2012 { fields.append(("Whites2012", signedInt(whites))) }
+        if let blacks = s.blacks2012 { fields.append(("Blacks2012", signedInt(blacks))) }
+        if let saturation = s.saturation { fields.append(("Saturation", signedInt(saturation))) }
+        return fields
+    }
+
+    private static func applyAutoDraft(_ autoDraft: ResolvedAutoDraftChanges?, to xmp: inout XMPData) {
+        guard let autoDraft else { return }
+        let fields = autoDraftCRSFields(for: autoDraft)
+        guard !fields.isEmpty else { return }
+        if xmp.simpleValue(namespace: XMPNamespace.crs, property: "Version") == nil {
+            xmp.setValue(.simple(autoDraft.settings.version ?? "15.4"), namespace: XMPNamespace.crs, property: "Version")
+        }
+        if xmp.simpleValue(namespace: XMPNamespace.crs, property: "ProcessVersion") == nil {
+            xmp.setValue(.simple(autoDraft.settings.processVersion ?? "15.4"), namespace: XMPNamespace.crs, property: "ProcessVersion")
+        }
+        xmp.setValue(.simple("True"), namespace: XMPNamespace.crs, property: "HasSettings")
+        for (property, value) in fields {
+            xmp.setValue(.simple(value), namespace: XMPNamespace.crs, property: property)
+        }
+    }
+
+    private static func assessAutoDraft(
+        _ autoDraft: ResolvedAutoDraftChanges?,
+        xmp: XMPData?,
+        into assessments: inout [FieldAssessment]
+    ) {
+        guard let autoDraft else { return }
+        let fields = autoDraftCRSFields(for: autoDraft)
+        guard !fields.isEmpty else { return }
+        guard let xmp else {
+            assessments.append(.willChange)
+            return
+        }
+        let allMatch = xmp.simpleValue(namespace: XMPNamespace.crs, property: "HasSettings") == "True"
+            && fields.allSatisfy { property, value in
+                xmp.simpleValue(namespace: XMPNamespace.crs, property: property) == value
+            }
+        assessments.append(allMatch ? .matches : .willChange)
     }
 
     private static func assessKeywords(

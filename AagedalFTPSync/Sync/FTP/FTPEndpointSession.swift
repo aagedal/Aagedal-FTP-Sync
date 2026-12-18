@@ -37,26 +37,56 @@ struct FTPEndpointSession: DownloadListingSession, Sendable {
     }
 
     func listFiles() async throws -> [String: SyncFile] {
-        try await walkFiles(onCompletedDirectory: nil)
+        try await listFiles(includeSubdirectories: true)
+    }
+
+    func listFiles(includeSubdirectories: Bool) async throws -> [String: SyncFile] {
+        try await walkFiles(includeSubdirectories: includeSubdirectories, onCompletedDirectory: nil)
     }
 
     func listFilesIncrementally(
         onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
     ) async throws -> [String: SyncFile] {
-        try await walkFiles(onCompletedDirectory: onCompletedDirectory)
+        try await listFilesIncrementally(
+            includeSubdirectories: true,
+            onCompletedDirectory: onCompletedDirectory
+        )
+    }
+
+    func listFilesIncrementally(
+        includeSubdirectories: Bool,
+        onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
+    ) async throws -> [String: SyncFile] {
+        try await walkFiles(
+            includeSubdirectories: includeSubdirectories,
+            onCompletedDirectory: onCompletedDirectory
+        )
     }
 
     func listDownloadFiles(onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?) async throws -> [String: SyncFile] {
-        try await walkFiles(allowFileCaseCollisions: true, onCompletedDirectory: onCompletedDirectory)
+        try await listDownloadFiles(includeSubdirectories: true, onCompletedDirectory: onCompletedDirectory)
+    }
+
+    func listDownloadFiles(
+        includeSubdirectories: Bool,
+        onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
+    ) async throws -> [String: SyncFile] {
+        try await walkFiles(
+            allowFileCaseCollisions: true,
+            includeSubdirectories: includeSubdirectories,
+            onCompletedDirectory: onCompletedDirectory
+        )
     }
 
     private func walkFiles(
         allowFileCaseCollisions: Bool = false,
+        includeSubdirectories: Bool = true,
         onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
     ) async throws -> [String: SyncFile] {
         try await RemoteTreeWalker.listFiles(
             root: normalizedRoot,
             allowFileCaseCollisions: allowFileCaseCollisions,
+            includeSubdirectories: includeSubdirectories,
             join: { root, child in
                 root.hasSuffix("/") ? root + child : root + "/" + child
             },

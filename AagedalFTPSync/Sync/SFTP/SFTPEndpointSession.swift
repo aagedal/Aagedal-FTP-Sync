@@ -16,17 +16,47 @@ struct SFTPEndpointSession: DownloadListingSession, Sendable {
     }
 
     func listFiles() async throws -> [String: SyncFile] {
-        try await transport.listFiles()
+        try await transport.listFiles(includeSubdirectories: true)
+    }
+
+    func listFiles(includeSubdirectories: Bool) async throws -> [String: SyncFile] {
+        try await transport.listFiles(includeSubdirectories: includeSubdirectories)
     }
 
     func listFilesIncrementally(
         onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
     ) async throws -> [String: SyncFile] {
-        try await transport.listFilesIncrementally(onCompletedDirectory: onCompletedDirectory)
+        try await transport.listFilesIncrementally(
+            includeSubdirectories: true,
+            onCompletedDirectory: onCompletedDirectory
+        )
+    }
+
+    func listFilesIncrementally(
+        includeSubdirectories: Bool,
+        onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
+    ) async throws -> [String: SyncFile] {
+        try await transport.listFilesIncrementally(
+            includeSubdirectories: includeSubdirectories,
+            onCompletedDirectory: onCompletedDirectory
+        )
     }
 
     func listDownloadFiles(onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?) async throws -> [String: SyncFile] {
-        try await transport.listDownloadFiles(onCompletedDirectory: onCompletedDirectory)
+        try await transport.listDownloadFiles(
+            includeSubdirectories: true,
+            onCompletedDirectory: onCompletedDirectory
+        )
+    }
+
+    func listDownloadFiles(
+        includeSubdirectories: Bool,
+        onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
+    ) async throws -> [String: SyncFile] {
+        try await transport.listDownloadFiles(
+            includeSubdirectories: includeSubdirectories,
+            onCompletedDirectory: onCompletedDirectory
+        )
     }
 
     func exportFile(_ file: SyncFile, to temporaryURL: URL) async throws {

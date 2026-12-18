@@ -96,7 +96,7 @@ actor DownloadNamingSession: EndpointSession {
         } else {
             try mappingCodec.validateExistingStore(at: mappingURL)
         }
-        occupied = Set(try await destination.listFiles().keys)
+        occupied = Set(try await destination.listFiles(includeSubdirectories: !filter.ignoresSubfolders).keys)
         existingLocalPaths = occupied
         occupied.formUnion(names.values)
         for path in occupied {
@@ -111,18 +111,33 @@ actor DownloadNamingSession: EndpointSession {
     }
 
     func listFiles() async throws -> [String: SyncFile] {
-        try await listFilesIncrementally { _ in }
+        try await listFiles(includeSubdirectories: !filter.ignoresSubfolders)
+    }
+
+    func listFiles(includeSubdirectories: Bool) async throws -> [String: SyncFile] {
+        try await listFilesIncrementally(includeSubdirectories: includeSubdirectories) { _ in }
     }
 
     func listFilesIncrementally(onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void) async throws -> [String: SyncFile] {
+        try await listFilesIncrementally(
+            includeSubdirectories: !filter.ignoresSubfolders,
+            onCompletedDirectory: onCompletedDirectory
+        )
+    }
+
+    func listFilesIncrementally(
+        includeSubdirectories: Bool,
+        onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
+    ) async throws -> [String: SyncFile] {
         try await prepare()
+        let recurse = includeSubdirectories && !filter.ignoresSubfolders
         if overwriteCaseVariants {
             // Select once from the complete listing so order and partial snapshots
             // cannot publish an older variant before a newer one is discovered.
             let files: [String: SyncFile]
             if let source = source as? any DownloadListingSession {
-                files = try await source.listDownloadFiles(onCompletedDirectory: nil)
-            } else { files = try await source.listFiles() }
+                files = try await source.listDownloadFiles(includeSubdirectories: recurse, onCompletedDirectory: nil)
+            } else { files = try await source.listFiles(includeSubdirectories: recurse) }
             return try replacingFiles(files.values.filter { filter.includesFilename(path: $0.relativePath) })
         }
         let callback: @Sendable (CompletedDirectoryListing) async throws -> Void = { listing in
@@ -131,9 +146,9 @@ actor DownloadNamingSession: EndpointSession {
         }
         let files: [String: SyncFile]
         if let source = source as? any DownloadListingSession {
-            files = try await source.listDownloadFiles(onCompletedDirectory: callback)
+            files = try await source.listDownloadFiles(includeSubdirectories: recurse, onCompletedDirectory: callback)
         } else {
-            files = try await source.listFilesIncrementally(onCompletedDirectory: callback)
+            files = try await source.listFilesIncrementally(includeSubdirectories: recurse, onCompletedDirectory: callback)
         }
         // Some sessions can only report part of the listing incrementally.
         let includedFiles = files.values.filter { filter.includesFilename(path: $0.relativePath) }

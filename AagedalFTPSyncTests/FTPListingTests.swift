@@ -901,6 +901,44 @@ final class FTPListingTests: XCTestCase {
         XCTAssertEqual(Set(files.keys), ["a/first.jpg", "z/second.jpg"])
     }
 
+    func testRemoteTreeWalkerIgnoresSubdirectoriesWithoutListingThem() async throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        actor ListedDirectories {
+            var paths: [String] = []
+            func record(_ path: String) { paths.append(path) }
+        }
+        let listed = ListedDirectories()
+        let tree: [String: [RemoteDirectoryEntry]] = [
+            "/": [
+                RemoteDirectoryEntry(name: "root.jpg", isDirectory: false, size: 10, modifiedAt: date, hasAuthoritativeTimestamp: true),
+                RemoteDirectoryEntry(name: "Archive", isDirectory: true, size: 0, modifiedAt: date, hasAuthoritativeTimestamp: true),
+                RemoteDirectoryEntry(name: "archive", isDirectory: true, size: 0, modifiedAt: date, hasAuthoritativeTimestamp: true),
+            ],
+            "/Archive": [
+                RemoteDirectoryEntry(name: "old.jpg", isDirectory: false, size: 20, modifiedAt: date, hasAuthoritativeTimestamp: true),
+            ],
+        ]
+        let collector = SnapshotCollector()
+
+        let files = try await RemoteTreeWalker.listFiles(
+            root: "/",
+            includeSubdirectories: false,
+            join: { root, child in root == "/" ? root + child : root + "/" + child },
+            listDirectory: { path in
+                await listed.record(path)
+                return tree[path] ?? []
+            },
+            onCompletedDirectory: { await collector.append($0) }
+        )
+
+        let listedPaths = await listed.paths
+        let snapshots = await collector.snapshots
+        XCTAssertEqual(listedPaths, ["/"])
+        XCTAssertEqual(Set(files.keys), ["root.jpg"])
+        XCTAssertEqual(snapshots.map(\.relativeDirectory), [""])
+        XCTAssertEqual(snapshots.first?.entries.map(\.relativePath), ["root.jpg"])
+    }
+
     func testDestinationFileAppearingAtConditionalCommitIsNotOverwritten() async throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let incoming = SyncFile(relativePath: "NEWS.JPG", size: 5, modifiedAt: date)

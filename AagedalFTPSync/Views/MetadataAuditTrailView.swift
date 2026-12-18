@@ -83,6 +83,7 @@ private struct MetadataAuditRow: View {
                                 Text(MetadataAuditEvidencePresentation.coordinateDecision(decision))
                             }
                             if let note = evidence.voiceMemoNote { Text(note) }
+                            if let note = evidence.autoDraftNote { Text(note) }
                             if let decision = evidence.geocodingDecision {
                                 Text(MetadataAuditEvidencePresentation.geocodingDecision(decision))
                             }

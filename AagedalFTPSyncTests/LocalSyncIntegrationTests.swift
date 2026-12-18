@@ -3044,6 +3044,68 @@ final class LocalSyncIntegrationTests: XCTestCase {
             FileManager.default.fileExists(atPath: fixture.outside.appendingPathComponent("escape.jpg").path)
         )
     }
+
+    func testIgnoreSubfoldersSkipsNestedFilesInOneWayTwoWayAndCleanup() async throws {
+        let fixture = try LocalFixture()
+        defer { fixture.cleanUp() }
+        let oldDate = Date().addingTimeInterval(-3 * 3_600)
+        let recentDate = Date().addingTimeInterval(-10 * 60)
+
+        let rootSource = fixture.left.appendingPathComponent("top.jpg")
+        let nestedSource = fixture.left.appendingPathComponent("sub/nested.jpg")
+        let unreadableDir = fixture.left.appendingPathComponent("unreadable")
+        try FileManager.default.createDirectory(at: nestedSource.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: unreadableDir, withIntermediateDirectories: true)
+        try Data("root-photo".utf8).write(to: rootSource)
+        try Data("nested-photo".utf8).write(to: nestedSource)
+        try FileManager.default.setAttributes([.modificationDate: recentDate], ofItemAtPath: rootSource.path)
+        try FileManager.default.setAttributes([.modificationDate: recentDate], ofItemAtPath: nestedSource.path)
+
+        // Existing old files in destination: root old file should be cleaned up,
+        // nested old file must be left completely untouched when ignoring sub-folders.
+        let oldRootTarget = fixture.right.appendingPathComponent("expired.jpg")
+        let oldNestedTarget = fixture.right.appendingPathComponent("sub/keep_old.jpg")
+        try FileManager.default.createDirectory(at: oldNestedTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("old-root".utf8).write(to: oldRootTarget)
+        try Data("old-nested".utf8).write(to: oldNestedTarget)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldRootTarget.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldNestedTarget.path)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unreadableDir.path) }
+
+        var oneWayJob = try fixture.job(direction: .leftToRight)
+        oneWayJob.filter.ignoresSubfolders = true
+        oneWayJob.filter.recentHours = 1
+        oneWayJob.targetCleanup = TargetCleanup(olderThanHours: 2)
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: fixture.root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: fixture.root.appendingPathComponent("manifest.json"))
+        )
+        let oneWayResult = try await engine.run(job: oneWayJob, leftPassword: nil, rightPassword: nil)
+
+        XCTAssertEqual(oneWayResult.transferred, 1)
+        XCTAssertEqual(oneWayResult.deleted, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.right.appendingPathComponent("top.jpg").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.right.appendingPathComponent("sub/nested.jpg").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldRootTarget.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldNestedTarget.path))
+
+        // Bidirectional sync also ignores sub-folders on both sides.
+        let rightRoot = fixture.right.appendingPathComponent("from_right.jpg")
+        try Data("right-photo".utf8).write(to: rightRoot)
+        try FileManager.default.setAttributes([.modificationDate: recentDate], ofItemAtPath: rightRoot.path)
+
+        var twoWayJob = try fixture.job(direction: .bidirectional)
+        twoWayJob.filter.ignoresSubfolders = true
+        let twoWayResult = try await engine.run(job: twoWayJob, leftPassword: nil, rightPassword: nil)
+
+        XCTAssertEqual(twoWayResult.transferred, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.left.appendingPathComponent("from_right.jpg").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.left.appendingPathComponent("sub/keep_old.jpg").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.right.appendingPathComponent("sub/nested.jpg").path))
+    }
 }
 
 private final class LocalFixture {

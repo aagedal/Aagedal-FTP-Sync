@@ -198,6 +198,13 @@ struct PhotographerProfile: Codable, Identifiable, Hashable, Sendable {
     }
     var workHours: PhotographerWorkHours? = nil
     var workHourOverrides: [PhotographerWorkHoursOverride]? = nil
+    // Optional so profiles saved earlier remain eligible for job auto-draft editing.
+    var disableAutoDraft: Bool? = nil
+
+    var disablesAutoDraft: Bool {
+        get { disableAutoDraft ?? false }
+        set { disableAutoDraft = newValue ? true : nil }
+    }
 
     init(
         id: UUID = UUID(),
@@ -248,7 +255,7 @@ struct PhotographerProfile: Codable, Identifiable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, filenamePrefix, creator, copyrightNotice, copyrightTemplateVersion, workHours, workHourOverrides
+        case id, name, filenamePrefix, creator, copyrightNotice, copyrightTemplateVersion, workHours, workHourOverrides, disableAutoDraft
     }
 
     init(from decoder: Decoder) throws {
@@ -267,6 +274,7 @@ struct PhotographerProfile: Codable, Identifiable, Hashable, Sendable {
             copyrightNotice = try container.decode(String.self, forKey: .copyrightNotice)
             workHours = try container.decodeIfPresent(PhotographerWorkHours.self, forKey: .workHours)
             workHourOverrides = try container.decodeIfPresent([PhotographerWorkHoursOverride].self, forKey: .workHourOverrides)
+            disableAutoDraft = try container.decodeIfPresent(Bool.self, forKey: .disableAutoDraft)
         } catch {
             if marked { throw MetadataTemplateRecordError.invalidSource }
             throw error
@@ -287,6 +295,7 @@ struct PhotographerProfile: Codable, Identifiable, Hashable, Sendable {
         try container.encodeIfPresent(copyrightTemplateVersion, forKey: .copyrightTemplateVersion)
         try container.encodeIfPresent(workHours, forKey: .workHours)
         try container.encodeIfPresent(workHourOverrides, forKey: .workHourOverrides)
+        try container.encodeIfPresent(disableAutoDraft, forKey: .disableAutoDraft)
     }
 
     /// Comma-separated camera filename initials, normalized for matching.

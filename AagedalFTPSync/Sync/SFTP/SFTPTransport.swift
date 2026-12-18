@@ -47,34 +47,50 @@ actor SFTPTransport {
         }
     }
 
-    func listFiles() async throws -> [String: SyncFile] {
+    func listFiles(includeSubdirectories: Bool = true) async throws -> [String: SyncFile] {
         try await perform(operation: "listing") {
-            try await self.walkFiles(onCompletedDirectory: nil)
+            try await self.walkFiles(
+                includeSubdirectories: includeSubdirectories,
+                onCompletedDirectory: nil
+            )
         }
     }
 
     func listFilesIncrementally(
+        includeSubdirectories: Bool = true,
         onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
     ) async throws -> [String: SyncFile] {
         try await perform(operation: "listing") {
-            try await self.walkFiles(onCompletedDirectory: onCompletedDirectory)
+            try await self.walkFiles(
+                includeSubdirectories: includeSubdirectories,
+                onCompletedDirectory: onCompletedDirectory
+            )
         }
     }
 
-    func listDownloadFiles(onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?) async throws -> [String: SyncFile] {
+    func listDownloadFiles(
+        includeSubdirectories: Bool = true,
+        onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
+    ) async throws -> [String: SyncFile] {
         try await perform(operation: "listing") {
-            try await self.walkFiles(allowFileCaseCollisions: true, onCompletedDirectory: onCompletedDirectory)
+            try await self.walkFiles(
+                allowFileCaseCollisions: true,
+                includeSubdirectories: includeSubdirectories,
+                onCompletedDirectory: onCompletedDirectory
+            )
         }
     }
 
     private func walkFiles(
         allowFileCaseCollisions: Bool = false,
+        includeSubdirectories: Bool = true,
         onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
     ) async throws -> [String: SyncFile] {
         let sftp = try await connect()
         return try await RemoteTreeWalker.listFiles(
             root: try await resolvedRoot(using: sftp),
             allowFileCaseCollisions: allowFileCaseCollisions,
+            includeSubdirectories: includeSubdirectories,
             join: { root, child in
                 root.hasSuffix("/") ? root + child : root + "/" + child
             },

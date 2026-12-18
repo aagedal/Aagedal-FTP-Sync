@@ -75,6 +75,7 @@ enum RemoteTreeWalker {
     static func listFiles(
         root: String,
         allowFileCaseCollisions: Bool = false,
+        includeSubdirectories: Bool = true,
         join: @Sendable (String, String) -> String,
         listDirectory: @Sendable (String) async throws -> [RemoteDirectoryEntry],
         onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
@@ -89,6 +90,7 @@ enum RemoteTreeWalker {
             directoryIndex += 1
             let entries = try await listDirectory(directory.remote)
                 .filter { !PathSafety.isInternalStagingPath($0.name) }
+                .filter { includeSubdirectories || !$0.isDirectory }
 
             let groups = Dictionary(grouping: entries, by: { PathSafety.localComparisonKey($0.name) })
             let unsafeEntries = groups.values.filter { group in
@@ -263,7 +265,12 @@ protocol EndpointSession: Sendable {
     var supportsCompletedDirectoryListings: Bool { get }
     func testConnection() async throws
     func listFiles() async throws -> [String: SyncFile]
+    func listFiles(includeSubdirectories: Bool) async throws -> [String: SyncFile]
     func listFilesIncrementally(
+        onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
+    ) async throws -> [String: SyncFile]
+    func listFilesIncrementally(
+        includeSubdirectories: Bool,
         onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
     ) async throws -> [String: SyncFile]
     func exportFile(_ file: SyncFile, to temporaryURL: URL) async throws
@@ -313,6 +320,37 @@ protocol EndpointSession: Sendable {
 /// Directory aliases and duplicate/Unicode-equivalent records remain rejected.
 protocol DownloadListingSession: EndpointSession {
     func listDownloadFiles(onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?) async throws -> [String: SyncFile]
+    func listDownloadFiles(
+        includeSubdirectories: Bool,
+        onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
+    ) async throws -> [String: SyncFile]
+}
+
+extension DownloadListingSession {
+    func listDownloadFiles(
+        includeSubdirectories: Bool,
+        onCompletedDirectory: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
+    ) async throws -> [String: SyncFile] {
+        if includeSubdirectories {
+            return try await listDownloadFiles(onCompletedDirectory: onCompletedDirectory)
+        }
+        let wrappedCallback: (@Sendable (CompletedDirectoryListing) async throws -> Void)?
+        if let callback = onCompletedDirectory {
+            wrappedCallback = { listing in
+                guard listing.relativeDirectory.isEmpty else { return }
+                let filtered = CompletedDirectoryListing(
+                    relativeDirectory: listing.relativeDirectory,
+                    entries: listing.entries.filter { $0.file != nil && !$0.relativePath.contains("/") },
+                    validatedAncestors: []
+                )
+                try await callback(filtered)
+            }
+        } else {
+            wrappedCallback = nil
+        }
+        let files = try await listDownloadFiles(onCompletedDirectory: wrappedCallback)
+        return files.filter { !$0.key.contains("/") }
+    }
 }
 
 protocol EndpointFileLookupSession: EndpointSession {
@@ -321,6 +359,11 @@ protocol EndpointFileLookupSession: EndpointSession {
 
 extension EndpointSession {
     var supportsCompletedDirectoryListings: Bool { false }
+
+    func listFiles(includeSubdirectories: Bool) async throws -> [String: SyncFile] {
+        let files = try await listFiles()
+        return includeSubdirectories ? files : files.filter { !$0.key.contains("/") }
+    }
 
     func listFilesIncrementally(
         onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
@@ -338,6 +381,25 @@ extension EndpointSession {
             validatedAncestors: []
         ))
         return files
+    }
+
+    func listFilesIncrementally(
+        includeSubdirectories: Bool,
+        onCompletedDirectory: @escaping @Sendable (CompletedDirectoryListing) async throws -> Void
+    ) async throws -> [String: SyncFile] {
+        if includeSubdirectories {
+            return try await listFilesIncrementally(onCompletedDirectory: onCompletedDirectory)
+        }
+        let files = try await listFilesIncrementally { listing in
+            guard listing.relativeDirectory.isEmpty else { return }
+            let filtered = CompletedDirectoryListing(
+                relativeDirectory: listing.relativeDirectory,
+                entries: listing.entries.filter { $0.file != nil && !$0.relativePath.contains("/") },
+                validatedAncestors: []
+            )
+            try await onCompletedDirectory(filtered)
+        }
+        return files.filter { !$0.key.contains("/") }
     }
 
     func testConnection() async throws {

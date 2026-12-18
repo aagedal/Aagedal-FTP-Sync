@@ -197,7 +197,7 @@ struct SavedMetadataProcessingActionsView: View {
     private var savedActionsAvailable: Bool {
         guard !hasUnsavedChanges, previewTask == nil, !store.isSuspendedForExternalWriter,
               let job = savedJob,
-              job.metadataAutomation?.isEnabled == true || job.metadataGeocoding?.isEnabled == true || job.metadataFaceRecognition != nil,
+              job.metadataAutomation?.isEnabled == true || job.metadataGeocoding?.isEnabled == true || job.metadataFaceRecognition != nil || job.metadataAutoDraft != nil,
               store.metadataFaceRecognitionRuntimeBlocker(for: job) == nil,
               job.direction != .bidirectional, job.destinationEndpoint?.kind == .local,
               !store.isJobBusy(job.id), store.jobs.first(where: { $0.id == job.id }) == job else { return false }

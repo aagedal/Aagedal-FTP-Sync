@@ -282,6 +282,45 @@ final class SourceSignatureRepositoryTests: XCTestCase {
         XCTAssertNotNil(retained)
     }
 
+    func testReconcileWithoutSubdirectoriesPreservesSubfolderSignatures() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanUp() }
+        let repository = SourceSignatureRepository(fileURL: fixture.fileURL)
+        let jobID = UUID()
+        let endpoint = Endpoint(kind: .ftp, host: "photos.example.com", username: "desk")
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let keptRoot = SyncFile(relativePath: "keep.jpg", size: 100, modifiedAt: baseDate)
+        let staleRoot = SyncFile(relativePath: "gone.jpg", size: 100, modifiedAt: baseDate)
+        let staleRootMemo = VoiceMemoCompanion.receipt(
+            image: staleRoot,
+            memo: SyncFile(relativePath: "gone.wav", size: 50, modifiedAt: baseDate)
+        )
+        let nestedFile = SyncFile(relativePath: "sub/nested.jpg", size: 200, modifiedAt: baseDate)
+        let nestedMemo = VoiceMemoCompanion.receipt(
+            image: nestedFile,
+            memo: SyncFile(relativePath: "sub/nested.wav", size: 60, modifiedAt: baseDate)
+        )
+
+        try await repository.record(
+            [keptRoot, staleRoot, staleRootMemo, nestedFile, nestedMemo],
+            jobID: jobID,
+            sourceEndpoint: endpoint
+        )
+
+        try await repository.reconcile(
+            jobID: jobID,
+            sourceEndpoint: endpoint,
+            sourceRelativePaths: [keptRoot.relativePath],
+            destinationRelativePaths: [keptRoot.relativePath],
+            observedAt: Date().addingTimeInterval(SourceSignatureRepository.missingSourceRetention + 60),
+            includeSubdirectories: false
+        )
+
+        let remaining = try await repository.signatures(jobID: jobID, sourceEndpoint: endpoint)
+        XCTAssertEqual(Set(remaining.keys), [keptRoot.relativePath, nestedFile.relativePath, nestedMemo.relativePath])
+    }
+
     func testPrunesOnlySupersededSourceEndpointIdentities() async throws {
         let fixture = makeFixture()
         defer { fixture.cleanUp() }

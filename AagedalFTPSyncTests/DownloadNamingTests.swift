@@ -395,6 +395,37 @@ final class DownloadNamingTests: XCTestCase {
         }
     }
 
+    func testIgnoreSubfoldersExcludesNestedFilesAndCollisionsFromDownloadNaming() async throws {
+        for overwrite in [false, true] {
+            let (root, endpoint, destination) = try fixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let source = NamedDownloadSource([
+                "TA_001.JPG": Data("root".utf8),
+                "archive/TA_002.JPG": Data("nested".utf8),
+                "archive/TA_003.NEF": Data(),
+                "archive/TA_003.nef": Data(),
+            ])
+            var job = SyncJob(name: "Root-only downloads")
+            job.left = Endpoint(kind: .ftp, host: "sync.example.org", username: "example")
+            job.right = endpoint
+            job.overwritesCaseVariantDownloads = overwrite
+            job.filter = FileFilter(preset: .photos, ignoreSubfolders: true)
+            let engine = SyncEngine(
+                sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+                downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json")),
+                sessionFactory: { entry, _, _ -> any EndpointSession in
+                    entry.kind.isRemote ? source : destination
+                }
+            )
+            let result = try await engine.run(job: job, leftPassword: nil, rightPassword: nil)
+            XCTAssertEqual(result.transferred, 1)
+            let paths = try await destination.listFiles().keys.sorted()
+            XCTAssertEqual(paths, ["TA_001.JPG"])
+            let reads = await source.downloads
+            XCTAssertEqual(reads, ["TA_001.JPG"])
+        }
+    }
+
     private func fixture() throws -> (URL, Endpoint, LocalEndpointSession) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let local = root.appendingPathComponent("downloads")
