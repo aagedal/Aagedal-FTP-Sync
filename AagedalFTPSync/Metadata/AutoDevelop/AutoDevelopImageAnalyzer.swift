@@ -38,7 +38,7 @@ struct ResolvedAutoDraftChanges: Equatable, Sendable {
 /// in memory, mirroring Photo Agent's `DevelopSourceDecodeService` + `AutoDevelopBatchService`.
 actor AutoDevelopImageAnalyzer {
     static let shared = AutoDevelopImageAnalyzer()
-    static let dependencyRevision = "photo-agent-auto-draft-v2"
+    static let dependencyRevision = "photo-agent-auto-draft-v3"
     static let analysisMaxPixelSize: CGFloat = 1_280
 
     nonisolated let executionQueue: DispatchSerialQueue

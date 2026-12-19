@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.2 — 2026-12-19
+
+- Improve **Auto Draft** face exposure prioritization and white balance accuracy (synced with Aagedal Photo Agent):
+  - Track primary face frame coverage (`primaryFaceAreaFraction`) from Vision face bounding boxes and prioritize face exposure over bright background lights when a face covers a large portion of the frame or sits in a dark room with isolated background light fixtures, while keeping face highlight protection and melanin-rich white-wall protection strictly enforced.
+  - Reduce white balance prior double-damping (`priorWeight` `0.08 → 0.015`) and widen the skin-tone magenta angle corridor (`-1.1 → -1.45 rad`) so cool/magenta-cast portraits recover natural skin tones cleanly.
+  - Bump the Auto Draft processing dependency revision (`photo-agent-auto-draft-v3`) so stale reprocessing refreshes untouched Auto Drafts with the updated solver.
+
 ## 3.2.1 — 2026-12-19
 
 - Fix selecting a custom **Auto Edited JPEG output** folder (and custom **Processed** folder) in Sync Job Settings: keep the folder picker target separate from SwiftUI's `isPresented` binding so dismissal no longer clears the target before the chosen folder and security-scoped bookmark are applied.
