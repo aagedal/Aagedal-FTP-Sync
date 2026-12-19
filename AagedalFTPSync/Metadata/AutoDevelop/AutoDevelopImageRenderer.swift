@@ -141,23 +141,34 @@ actor AutoDevelopImageRenderer {
     }
 
     /// Computes deterministic rendered `.jpg` relative paths for a batch of source relative paths.
-    /// Unique stems map directly to `<stem>.jpg`; colliding stems (such as a RAW+JPEG pair
+    /// Unique stems map directly to `<stem>.jpg`; colliding photo stems (such as a RAW+JPEG pair
     /// `IMG_001.ARW` and `IMG_001.JPG`) are disambiguated with their uppercase source extension
     /// (`IMG_001_ARW.jpg` and `IMG_001_JPG.jpg`) so neither overwrites the other.
+    /// Non-photo companions (such as `.xmp` sidecars or `.wav` voice memos) are ignored.
     static func renderedRelativePath(
         for relativePath: String,
         allCandidatePaths: [String]
     ) -> String {
+        let photoExtensions = FilterPreset.photos.extensions
         let baseKey = normalizedStemPath(for: relativePath)
-        let matching = allCandidatePaths.filter { normalizedStemPath(for: $0) == baseKey }
+        let matching = allCandidatePaths.filter { candidate in
+            guard normalizedStemPath(for: candidate) == baseKey else { return false }
+            let ext = (candidate as NSString).pathExtension.lowercased()
+            guard let photoExtensions else { return !ext.isEmpty }
+            return photoExtensions.contains(ext)
+        }
         let nsPath = relativePath as NSString
         let directory = nsPath.deletingLastPathComponent
         let filename = nsPath.lastPathComponent as NSString
         let stem = filename.deletingPathExtension
         let ext = filename.pathExtension.uppercased()
 
+        var matchingExtensions = Set(matching.map { ($0 as NSString).pathExtension.lowercased() })
+        if !ext.isEmpty {
+            matchingExtensions.insert(ext.lowercased())
+        }
         let renderedName: String
-        if Set(matching.map { ($0 as NSString).pathExtension.lowercased() }).count > 1, !ext.isEmpty {
+        if matchingExtensions.count > 1, !ext.isEmpty {
             renderedName = "\(stem)_\(ext).jpg"
         } else {
             renderedName = "\(stem).jpg"
@@ -206,8 +217,8 @@ actor AutoDevelopImageRenderer {
                 orientation: orientation
             )
             // Never let header-based scaleFactor rounding shrink below the requested maxLongEdge.
-            if let decodeMaxPixelSize, let decoded = rawResult,
-               max(decoded.image.extent.width, decoded.image.extent.height) < decodeMaxPixelSize * 0.98 {
+            if let maxLongEdge, maxLongEdge > 0, let decoded = rawResult,
+               max(decoded.image.extent.width, decoded.image.extent.height) < CGFloat(maxLongEdge) {
                 rawResult = try AutoDevelopImageAnalyzer.decodeRAW(
                     from: url,
                     maxPixelSize: nil,
@@ -236,13 +247,12 @@ actor AutoDevelopImageRenderer {
                 sourceHasHDRHeadroom: true
             )
         } else {
-            var options: [CIImageOption: Any] = [
+            // Decode non-RAW images as SDR to match AutoDevelopImageAnalyzer.decodeNonRAW
+            // and avoid expanding gain-map HDR pixels above 1.0 without an HDR tone-map pass.
+            let options: [CIImageOption: Any] = [
                 .applyOrientationProperty: true,
                 .toneMapHDRtoSDR: false,
             ]
-            if draft.settings.hasDevelopAdjustments {
-                options[.expandToHDR] = true
-            }
             guard let ciImage = CIImage(contentsOf: url, options: options) else {
                 throw AppError.transferFailed("Could not decode image for Auto Edited rendering.")
             }
@@ -261,11 +271,16 @@ actor AutoDevelopImageRenderer {
         let longest = max(extent.width, extent.height)
         guard longest.isFinite, longest > maxPixelSize else { return image }
         let scale = maxPixelSize / longest
+        let targetWidth = max(1, (extent.width * scale).rounded())
+        let targetHeight = max(1, (extent.height * scale).rounded())
         return image
             .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
             .clampedToExtent()
-            .transformed(by: CGAffineTransform(scaleX: scale, y: scale), highQualityDownsample: true)
-            .cropped(to: CGRect(x: 0, y: 0, width: extent.width * scale, height: extent.height * scale))
+            .transformed(
+                by: CGAffineTransform(scaleX: targetWidth / extent.width, y: targetHeight / extent.height),
+                highQualityDownsample: true
+            )
+            .cropped(to: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
     }
 
     // MARK: - Photo Agent Metal + CIFilter Render
@@ -356,7 +371,7 @@ actor AutoDevelopImageRenderer {
             mipmapped: false
         )
         dstDesc.usage = [.shaderRead, .shaderWrite]
-        dstDesc.storageMode = .shared
+        dstDesc.storageMode = .private
 
         guard let srcTexture = device.makeTexture(descriptor: srcDesc),
               let dstTexture = device.makeTexture(descriptor: dstDesc),
@@ -429,6 +444,7 @@ actor AutoDevelopImageRenderer {
         encoder.endEncoding()
 
         computeCommandBuffer.commit()
+        uploadCommandBuffer.waitUntilCompleted()
         computeCommandBuffer.waitUntilCompleted()
         guard uploadCommandBuffer.status == .completed,
               computeCommandBuffer.status == .completed else {
@@ -597,6 +613,17 @@ actor AutoDevelopImageRenderer {
             }
             destMetadata.xmp = mergedXMP
             try mirrorSidecarXMPIntoIPTC(sidecarXMP, metadata: &destMetadata)
+            if let sidecarGPS = MetadataWriter.xmpGPSPosition(sidecarXMP) {
+                destMetadata.setGPS(
+                    latitude: sidecarGPS.latitude,
+                    longitude: sidecarGPS.longitude,
+                    altitude: sidecarGPS.altitudeMeters
+                )
+                if sidecarXMP.exifGPSTimeStamp == nil {
+                    _ = destMetadata.removeGPSTag(ExifTag.gpsTimeStamp)
+                    _ = destMetadata.removeGPSTag(ExifTag.gpsDateStamp)
+                }
+            }
         }
 
         // Start from a clean Camera Raw slate, then document baked adjustments as AlreadyApplied="True"
@@ -609,6 +636,13 @@ actor AutoDevelopImageRenderer {
         xmp.removeAll(namespace: XMPNamespace.gImage)
         xmp.removeAll(namespace: XMPNamespace.gDepth)
         xmp.removeAll(namespace: "http://ns.adobe.com/xap/1.0/g/img/")
+        xmp.removeValue(namespace: XMPNamespace.exif, property: "PixelXDimension")
+        xmp.removeValue(namespace: XMPNamespace.exif, property: "PixelYDimension")
+        xmp.removeValue(namespace: XMPNamespace.tiff, property: "ImageWidth")
+        xmp.removeValue(namespace: XMPNamespace.tiff, property: "ImageLength")
+        if xmp.value(namespace: XMPNamespace.exif, property: "ColorSpace") != nil {
+            xmp.setValue(.simple("1"), namespace: XMPNamespace.exif, property: "ColorSpace")
+        }
 
         if bakedDraft.settings.hasDevelopAdjustments {
             MetadataWriter.applyBakedAutoDraft(bakedDraft, to: &xmp)
@@ -618,10 +652,29 @@ actor AutoDevelopImageRenderer {
         xmp.setValue(.simple("Aagedal FTP Sync \(version)"), namespace: XMPNamespace.xmp, property: "CreatorTool")
         destMetadata.xmp = xmp
 
-        // Drop source thumbnail and stale pixel-dimension tags (may differ if resized).
+        // Drop source thumbnail, TIFF raster-structure tags (from TIFF-based RAWs),
+        // stale pixel-dimension tags (may differ if resized), and Adobe RGB interop pointers.
         destMetadata.exif?.ifd1 = nil
-        destMetadata.removeExifSubIFDTag(0xA002)
-        destMetadata.removeExifSubIFDTag(0xA003)
+        for tiffRasterTag: UInt16 in [
+            0x0100, 0x0101, 0x0102, 0x0103, 0x0106,
+            0x0111, 0x0115, 0x0116, 0x0117, 0x014A,
+            0x0201, 0x0202,
+        ] {
+            _ = destMetadata.removeExifTag(tiffRasterTag)
+        }
+        _ = destMetadata.removeExifSubIFDTag(0xA002)
+        _ = destMetadata.removeExifSubIFDTag(0xA003)
+        _ = destMetadata.removeExifSubIFDTag(0xA005)
+        if var exif = destMetadata.exif, let exifIFD = exif.exifIFD {
+            let colorSpaceBytes = exif.byteOrder == .littleEndian
+                ? Data([0x01, 0x00])
+                : Data([0x00, 0x01])
+            let srgbEntry = IFDEntry(tag: 0xA001, type: .short, count: 1, valueData: colorSpaceBytes)
+            var entries = exifIFD.entries.filter { $0.tag != 0xA001 }
+            entries.append(srgbEntry)
+            exif.exifIFD = IFD(entries: entries, nextIFDOffset: exifIFD.nextIFDOffset)
+            destMetadata.exif = exif
+        }
 
         // Rendered pixels are already baked upright.
         destMetadata.setOrientation(1)
@@ -656,8 +709,21 @@ actor AutoDevelopImageRenderer {
         if let city = xmp.city, !city.isEmpty {
             try? iptc.setValue(city, for: .city)
         }
+        if let state = xmp.state, !state.isEmpty {
+            try? iptc.setValue(state, for: .provinceState)
+        }
         if let country = xmp.country, !country.isEmpty {
             try? iptc.setValue(country, for: .countryPrimaryLocationName)
+        }
+        if let countryCode = xmp.simpleValue(namespace: XMPNamespace.iptcCore, property: "CountryCode"),
+           !countryCode.isEmpty {
+            try? iptc.setValue(countryCode, for: .countryPrimaryLocationCode)
+        }
+        if let credit = xmp.credit, !credit.isEmpty {
+            try? iptc.setValue(credit, for: .credit)
+        }
+        if let source = xmp.source, !source.isEmpty {
+            try? iptc.setValue(source, for: .source)
         }
         metadata.iptc = iptc
     }

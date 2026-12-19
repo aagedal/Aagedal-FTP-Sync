@@ -714,9 +714,12 @@ final class AutoDraftSyncTests: XCTestCase {
     func testRenderedRelativePathDisambiguatesRAWAndJPEGPairs() {
         let batch = [
             "TA_001.JPG",
+            "TA_001.WAV",
             "day1/IMG_100.ARW",
             "day1/IMG_100.JPG",
             "day1/IMG_200.NEF",
+            "day1/IMG_200.xmp",
+            "day1/IMG_200.MOV",
         ]
         XCTAssertEqual(
             AutoDevelopImageRenderer.renderedRelativePath(for: "TA_001.JPG", allCandidatePaths: batch),
@@ -734,6 +737,72 @@ final class AutoDraftSyncTests: XCTestCase {
             AutoDevelopImageRenderer.renderedRelativePath(for: "day1/IMG_200.NEF", allCandidatePaths: batch),
             "day1/IMG_200.jpg"
         )
+    }
+
+    func testHasCameraRawDevelopSettingsDetectsCropOnlyEdits() {
+        var xmp = XMPData()
+        xmp.setValue(.simple("False"), namespace: XMPNamespace.crs, property: "HasSettings")
+        xmp.setValue(.simple("True"), namespace: XMPNamespace.crs, property: "HasCrop")
+        XCTAssertTrue(MetadataWriter.hasCameraRawDevelopSettings(in: xmp))
+    }
+
+    func testRenderedJPEGSanitizesSRGBMetadataAndRemovesStaleDimensions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftMetaSanitize-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceURL = root.appendingPathComponent("ADOBE_RGB.JPG")
+        try writeUnderexposedSceneJPEG(to: sourceURL, width: 320, height: 200)
+
+        var sourceMeta = try ImageMetadata.read(from: sourceURL)
+        var xmp = sourceMeta.xmp ?? XMPData()
+        xmp.setValue(.simple("65535"), namespace: XMPNamespace.exif, property: "ColorSpace")
+        xmp.setValue(.simple("320"), namespace: XMPNamespace.exif, property: "PixelXDimension")
+        xmp.setValue(.simple("200"), namespace: XMPNamespace.exif, property: "PixelYDimension")
+        xmp.setValue(.simple("320"), namespace: XMPNamespace.tiff, property: "ImageWidth")
+        xmp.setValue(.simple("200"), namespace: XMPNamespace.tiff, property: "ImageLength")
+        sourceMeta.xmp = xmp
+        var exif = sourceMeta.exif ?? ExifData(byteOrder: .bigEndian)
+        let uncalibrated = exif.byteOrder == .littleEndian ? Data([0xFF, 0xFF]) : Data([0xFF, 0xFF])
+        var exifEntries = (exif.exifIFD?.entries ?? []).filter { $0.tag != 0xA001 }
+        exifEntries.append(IFDEntry(tag: 0xA001, type: .short, count: 1, valueData: uncalibrated))
+        exif.exifIFD = IFD(entries: exifEntries, nextIFDOffset: exif.exifIFD?.nextIFDOffset ?? 0)
+        sourceMeta.exif = exif
+        _ = try sourceMeta.write(to: sourceURL)
+
+        let renderedURL = root.appendingPathComponent("ADOBE_RGB_rendered.jpg")
+        let draft = ResolvedAutoDraftChanges(
+            settings: AutoDevelopCameraRawSettings(whiteBalance: "As Shot", exposure2012: 0.5),
+            usesIncrementalWhiteBalance: true,
+            summary: "Auto draft (sanitize test)"
+        )
+        let settings = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            renderedLocation: .autoEditedSubfolder,
+            jpegQuality: 90,
+            maxLongEdge: 160
+        )
+        _ = try await AutoDevelopImageRenderer.shared.renderJPEG(
+            AutoDraftRenderRequest(
+                sourceImageURL: sourceURL,
+                metadataSourceURL: sourceURL,
+                sidecarURL: nil,
+                relativePath: "ADOBE_RGB.JPG",
+                draft: draft,
+                settings: settings,
+                destinationURL: renderedURL
+            )
+        )
+
+        let outMeta = try ImageMetadata.read(from: renderedURL)
+        XCTAssertEqual(outMeta.xmp?.simpleValue(namespace: XMPNamespace.exif, property: "ColorSpace"), "1")
+        XCTAssertNil(outMeta.xmp?.value(namespace: XMPNamespace.exif, property: "PixelXDimension"))
+        XCTAssertNil(outMeta.xmp?.value(namespace: XMPNamespace.exif, property: "PixelYDimension"))
+        XCTAssertNil(outMeta.xmp?.value(namespace: XMPNamespace.tiff, property: "ImageWidth"))
+        XCTAssertNil(outMeta.xmp?.value(namespace: XMPNamespace.tiff, property: "ImageLength"))
+        let csEntry = try XCTUnwrap(outMeta.exif?.exifIFD?.entry(for: 0xA001))
+        let expectedBytes = outMeta.exif?.byteOrder == .littleEndian ? Data([0x01, 0x00]) : Data([0x00, 0x01])
+        XCTAssertEqual(csEntry.valueData, expectedBytes)
     }
 
     func testRenderOutputSettingsValidationAndConfigurationTransfer() throws {
@@ -808,6 +877,82 @@ final class AutoDraftSyncTests: XCTestCase {
         let transferredFolder = try XCTUnwrap(transferDecoded.jobs.first?.metadataAutoDraft?.renderedFolder)
         XCTAssertEqual(transferredFolder.localPath, "/tmp/auto-edited-custom")
         XCTAssertNil(transferredFolder.bookmark)
+    }
+
+    func testJobFolderPickerAppliesSelectionAfterSwiftUIDismissal() throws {
+        var job = SyncJob(
+            name: "Custom Folder Picker",
+            left: Endpoint(kind: .local, localPath: "/tmp/src", bookmark: Data([1])),
+            right: Endpoint(kind: .local, localPath: "/tmp/dst", bookmark: Data([2])),
+            direction: .leftToRight
+        )
+        job.metadataAutoDraft = MetadataAutoDraftSettings(
+            outputMode: .xmpAndRendered,
+            renderedLocation: .customFolder,
+            renderedFolder: .local
+        )
+
+        var picker = JobFolderPickerState()
+        picker.present(.autoEditedFolder)
+        XCTAssertTrue(picker.isPresented)
+        XCTAssertEqual(picker.target, .autoEditedFolder)
+
+        // SwiftUI's .fileImporter sets isPresented = false before invoking onCompletion.
+        picker.isPresented = false
+
+        let autoEditedURL = URL(fileURLWithPath: "/tmp/auto-edited-custom")
+        let autoEditedError = picker.apply(.success([autoEditedURL]), to: &job) { url in
+            (data: Data([4, 5, 6]), resolvedURL: url)
+        }
+        XCTAssertNil(autoEditedError)
+        XCTAssertNil(picker.target)
+        XCTAssertFalse(picker.isPresented)
+        XCTAssertEqual(job.metadataAutoDraft?.renderedLocation, .customFolder)
+        XCTAssertEqual(job.metadataAutoDraft?.renderedFolder?.localPath, "/tmp/auto-edited-custom")
+        XCTAssertEqual(job.metadataAutoDraft?.renderedFolder?.bookmark, Data([4, 5, 6]))
+        XCTAssertNil(job.validationMessage)
+
+        // Also verify processed folder picker target survives isPresented = false
+        picker.present(.processedFolder)
+        picker.isPresented = false
+        let processedURL = URL(fileURLWithPath: "/tmp/processed-custom")
+        let processedError = picker.apply(.success([processedURL]), to: &job) { url in
+            (data: Data([7, 8, 9]), resolvedURL: url)
+        }
+        XCTAssertNil(processedError)
+        XCTAssertEqual(job.processedFilesLocation, .customFolder)
+        XCTAssertEqual(job.processedFolder?.localPath, "/tmp/processed-custom")
+        XCTAssertEqual(job.processedFolder?.bookmark, Data([7, 8, 9]))
+
+        // Verify failure preserves the alert title for autoEditedFolder after dismissal
+        picker.present(.autoEditedFolder)
+        picker.isPresented = false
+        let failure = picker.apply(.failure(CocoaError(.fileReadNoPermission)), to: &job)
+        XCTAssertEqual(failure?.title, "Auto Edited Folder")
+        XCTAssertNil(picker.target)
+
+        // Verify cancellation clears target
+        picker.present(.autoEditedFolder)
+        picker.cancel()
+        XCTAssertFalse(picker.isPresented)
+        XCTAssertNil(picker.target)
+
+        // Verify round-trip persistence through JobRepository preserves the custom Auto Edited folder
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftFolderPersist-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = AppStorageLayout(root: root, storageFormat: .version3)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let emptyStore = try VersionedStoreCodec(format: .version3, store: .jobs).encode([SyncJob](), encoder: encoder)
+        try emptyStore.write(to: storage.jobs)
+        let repo = JobRepository(storage: storage)
+        try repo.save([job])
+        let reloaded = try repo.load()
+        XCTAssertEqual(reloaded.count, 1)
+        XCTAssertEqual(reloaded.first?.metadataAutoDraft?.renderedLocation, .customFolder)
+        XCTAssertEqual(reloaded.first?.metadataAutoDraft?.renderedFolder?.localPath, "/tmp/auto-edited-custom")
+        XCTAssertEqual(reloaded.first?.metadataAutoDraft?.renderedFolder?.bookmark, Data([4, 5, 6]))
     }
 
     func testSyncXMPAndRenderedToAutoEditedSubfolderAndStaleReprocess() async throws {

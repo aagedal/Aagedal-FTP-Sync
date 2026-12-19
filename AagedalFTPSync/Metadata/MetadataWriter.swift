@@ -803,6 +803,7 @@ enum MetadataWriter {
             return value?.isEmpty == false ? value : nil
         }
         if crsValue("HasSettings")?.lowercased() == "true" { return true }
+        if crsValue("HasCrop")?.lowercased() == "true" { return true }
         if crsValue("ConvertToGrayscale")?.lowercased() == "true" { return true }
         if let wb = crsValue("WhiteBalance"), wb.lowercased() != "as shot" { return true }
         if let exp = crsValue("Exposure2012").flatMap(Double.init), abs(exp) >= 0.001 { return true }
@@ -1079,7 +1080,7 @@ enum MetadataWriter {
         return position.isValid ? position : nil
     }
 
-    private static func xmpGPSPosition(_ xmp: XMPData) -> ScheduledGPSPosition? {
+    static func xmpGPSPosition(_ xmp: XMPData) -> ScheduledGPSPosition? {
         guard let latitude = parseXMPCoordinate(xmp.exifGPSLatitude, isLatitude: true),
               let longitude = parseXMPCoordinate(xmp.exifGPSLongitude, isLatitude: false) else {
             return nil

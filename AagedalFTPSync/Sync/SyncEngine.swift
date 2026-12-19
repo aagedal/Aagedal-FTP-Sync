@@ -2172,7 +2172,11 @@ struct SyncEngine: Sendable {
         var processed = earlySnapshot.result.processed
         var occupiedProcessedPaths = Set(processedFiles.keys)
         var currentAutoEditedFiles = autoEditedFiles
-        let allBatchPhotoPaths = candidates.map(\.relativePath)
+        let allBatchPhotoPaths = Array(
+            Set(sourceFiles.keys)
+                .union(effectiveDestinationFiles.keys)
+                .union(candidates.map(\.relativePath))
+        )
         var metadataReport = MetadataRunReport(entries: earlySnapshot.result.metadataReport.entries.filter {
             !changedEarlyPaths.contains($0.relativePath)
         })

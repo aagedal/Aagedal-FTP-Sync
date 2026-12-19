@@ -14,15 +14,10 @@ struct JobDetailEditor: View {
     @State private var saveConfirmation = false
     @State private var showMetadataAudit = false
     @State private var showSyncFailureHistory = false
-    @State private var activeFolderPicker: FolderPickerTarget?
-    @State private var folderPickerError: (title: String, message: String)?
+    @State private var folderPicker = JobFolderPickerState()
+    @State private var folderPickerError: JobFolderPickerState.PickerError?
     @State private var showCredentialLoadError = false
     @State private var selectedSettingsTab: SettingsTab = .serverAndSync
-
-    private enum FolderPickerTarget {
-        case processedFolder
-        case autoEditedFolder
-    }
 
     private enum SettingsTab: Hashable {
         case serverAndSync, metadata, metadataSync, processing, files
@@ -131,42 +126,18 @@ struct JobDetailEditor: View {
             }
         }
         .fileImporter(
-            isPresented: Binding(
-                get: { activeFolderPicker != nil },
-                set: { if !$0 { activeFolderPicker = nil } }
-            ),
+            isPresented: $folderPicker.isPresented,
             allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
-            let target = activeFolderPicker
-            activeFolderPicker = nil
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first, let target else { return }
-                do {
-                    let bookmark = try FolderBookmark.create(for: url)
-                    let endpoint = Endpoint(
-                        kind: .local,
-                        localPath: bookmark.resolvedURL.path,
-                        bookmark: bookmark.data
-                    )
-                    switch target {
-                    case .processedFolder:
-                        draft.processedFolder = endpoint
-                        draft.processedFilesLocation = .customFolder
-                    case .autoEditedFolder:
-                        draft.metadataAutoDraft?.renderedFolder = endpoint
-                        draft.metadataAutoDraft?.renderedLocation = .customFolder
-                    }
-                } catch {
-                    let title = target == .autoEditedFolder ? "Auto Edited Folder" : "Processed Folder"
-                    folderPickerError = (title, "Folder access could not be saved: \(error.localizedDescription)")
+            allowsMultipleSelection: false,
+            onCompletion: { result in
+                if let error = folderPicker.apply(result, to: &session.draft) {
+                    folderPickerError = error
                 }
-            case .failure(let error):
-                let title = target == .autoEditedFolder ? "Auto Edited Folder" : "Processed Folder"
-                folderPickerError = (title, "The folder could not be selected: \(error.localizedDescription)")
+            },
+            onCancellation: {
+                folderPicker.cancel()
             }
-        }
+        )
         .alert(folderPickerError?.title ?? "Folder", isPresented: Binding(
             get: { folderPickerError != nil },
             set: { if !$0 { folderPickerError = nil } }
@@ -445,7 +416,7 @@ struct JobDetailEditor: View {
                                     .foregroundStyle(draft.processedFolder?.localPath.isEmpty == false ? .primary : .secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
-                                Button("Choose…") { activeFolderPicker = .processedFolder }
+                                Button("Choose…") { folderPicker.present(.processedFolder) }
                             }
                         }
                     case .processedSubfolder:
@@ -551,7 +522,7 @@ struct JobDetailEditor: View {
                                     .foregroundStyle(autoDraft.renderedFolder?.localPath.isEmpty == false ? .primary : .secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
-                                Button("Choose…") { activeFolderPicker = .autoEditedFolder }
+                                Button("Choose…") { folderPicker.present(.autoEditedFolder) }
                                     .accessibilityIdentifier("auto-draft-choose-folder")
                             }
                         }
@@ -1009,9 +980,9 @@ struct JobDetailEditor: View {
                 draft.metadataAutoDraft?.outputMode = outputMode
                 if outputMode.rendersEditedCopies,
                    draft.metadataAutoDraft?.renderedLocation == .customFolder,
-                   draft.metadataAutoDraft?.renderedFolder == nil {
+                   draft.metadataAutoDraft?.renderedFolder?.localPath.isEmpty != false {
                     draft.metadataAutoDraft?.renderedFolder = .local
-                    activeFolderPicker = .autoEditedFolder
+                    folderPicker.present(.autoEditedFolder)
                 }
             }
         )
@@ -1023,9 +994,9 @@ struct JobDetailEditor: View {
             set: { location in
                 guard draft.metadataAutoDraft != nil else { return }
                 draft.metadataAutoDraft?.renderedLocation = location
-                if location == .customFolder, draft.metadataAutoDraft?.renderedFolder == nil {
+                if location == .customFolder, draft.metadataAutoDraft?.renderedFolder?.localPath.isEmpty != false {
                     draft.metadataAutoDraft?.renderedFolder = .local
-                    activeFolderPicker = .autoEditedFolder
+                    folderPicker.present(.autoEditedFolder)
                 }
             }
         )
@@ -1151,9 +1122,9 @@ struct JobDetailEditor: View {
             get: { draft.effectiveProcessedFilesLocation },
             set: { location in
                 draft.processedFilesLocation = location
-                if location == .customFolder, draft.processedFolder == nil {
+                if location == .customFolder, draft.processedFolder?.localPath.isEmpty != false {
                     draft.processedFolder = .local
-                    activeFolderPicker = .processedFolder
+                    folderPicker.present(.processedFolder)
                 }
             }
         )
@@ -1309,5 +1280,82 @@ struct JobDetailEditor: View {
             saveConfirmation = false
         }
         return true
+    }
+}
+
+/// Tracks the presentation and target of `JobDetailEditor`'s shared folder `.fileImporter`.
+/// Keeping `isPresented` separate from `target` ensures SwiftUI's dismissal write
+/// (`isPresented = false`, which runs before `onCompletion`) does not clear `target`
+/// before the chosen folder is applied to the draft.
+struct JobFolderPickerState: Equatable, Sendable {
+    enum Target: Equatable, Sendable {
+        case processedFolder
+        case autoEditedFolder
+
+        var alertTitle: String {
+            switch self {
+            case .processedFolder: "Processed Folder"
+            case .autoEditedFolder: "Auto Edited Folder"
+            }
+        }
+    }
+
+    struct PickerError: Equatable, Sendable {
+        let title: String
+        let message: String
+    }
+
+    var isPresented = false
+    private(set) var target: Target?
+
+    mutating func present(_ target: Target) {
+        self.target = target
+        isPresented = true
+    }
+
+    mutating func cancel() {
+        isPresented = false
+        target = nil
+    }
+
+    mutating func apply(
+        _ result: Result<[URL], Error>,
+        to draft: inout SyncJob,
+        makeBookmark: (URL) throws -> (data: Data, resolvedURL: URL) = FolderBookmark.create(for:)
+    ) -> PickerError? {
+        let activeTarget = target
+        target = nil
+        isPresented = false
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first, let activeTarget else { return nil }
+            do {
+                let bookmark = try makeBookmark(url)
+                let endpoint = Endpoint(
+                    kind: .local,
+                    localPath: bookmark.resolvedURL.path,
+                    bookmark: bookmark.data
+                )
+                switch activeTarget {
+                case .processedFolder:
+                    draft.processedFolder = endpoint
+                    draft.processedFilesLocation = .customFolder
+                case .autoEditedFolder:
+                    draft.metadataAutoDraft?.renderedFolder = endpoint
+                    draft.metadataAutoDraft?.renderedLocation = .customFolder
+                }
+                return nil
+            } catch {
+                return PickerError(
+                    title: activeTarget.alertTitle,
+                    message: "Folder access could not be saved: \(error.localizedDescription)"
+                )
+            }
+        case .failure(let error):
+            return PickerError(
+                title: (activeTarget ?? .processedFolder).alertTitle,
+                message: "The folder could not be selected: \(error.localizedDescription)"
+            )
+        }
     }
 }

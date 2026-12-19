@@ -2017,7 +2017,7 @@ struct AutoDevelopDraftService: Sendable {
                 trial.exposure = ev
                 let s = measure(trial)
                 guard let f = s.faceLitLuma else { return 0 }
-                if ev > 0 && f < targetFace {
+                if ev > 0 {
                     if faceHighlightsTooHot(s) { return .infinity }
                     if s.p95 > maxHighlightP95 || s.p98 > maxHighlightP98 || s.p99 > maxHighlightP99 {
                         return .infinity
