@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.2.1 — 2026-12-19
+
+- Fix selecting a custom **Auto Edited JPEG output** folder (and custom **Processed** folder) in Sync Job Settings: keep the folder picker target separate from SwiftUI's `isPresented` binding so dismissal no longer clears the target before the chosen folder and security-scoped bookmark are applied.
+- Fix **Auto Edited** JPEG rendering and metadata fidelity:
+  - Keep non-RAW export decoding in SDR to match analysis and prevent blown highlights on gain-map HDR HEIC/JPEG photos.
+  - Fix the face-exposure highlight guard in `AutoDevelopDraftService` so highlight-clipping positive EV probes cannot win over highlight-safe candidates.
+  - Wait for Metal upload completion before validating command-buffer status and integer-round downsampled export extents to prevent 1px edge fringes.
+  - Mirror RAW XMP sidecar GPS coordinates and additional IPTC fields (`Credit`, `Source`, `Province/State`, `Country Code`) into rendered JPEGs, set EXIF/XMP `ColorSpace` to sRGB, and strip RAW TIFF IFD0 raster tags and stale XMP pixel dimensions.
+  - Ignore non-photo companions (`.xmp`, `.wav`, `.mov`) when disambiguating rendered JPEG filenames and include known source/destination paths across sync ticks so RAW+JPEG pairs never overwrite each other.
+  - Recognize crop-only Camera Raw edits (`crs:HasCrop="True"`) so Auto Draft preserves them.
+
 ## 3.2.0 — 2026-12-18
 
 - Update the **Auto Draft** algorithm to match Aagedal Photo Agent:

@@ -525,7 +525,7 @@ struct MetadataProcessingFingerprint: Codable, Equatable, Sendable {
                 canonical.append("auto-draft-render-v1")
                 canonical.append(autoDraft.outputMode.rawValue)
                 canonical.append(autoDraft.renderedLocation.rawValue)
-                canonical.append(autoDraft.renderedFolder?.localPath)
+                canonical.append(autoDraft.renderedLocation == .customFolder ? autoDraft.renderedFolder?.localPath : nil)
                 canonical.append(String(autoDraft.jpegQuality))
                 canonical.append(autoDraft.maxLongEdge.map(String.init))
             }
