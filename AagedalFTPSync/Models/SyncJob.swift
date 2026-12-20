@@ -78,12 +78,26 @@ struct FileFilter: Codable, Hashable, Sendable {
     var excludedFilenamePrefixes: String? = nil
     var excludedFilenameSuffixes: String? = nil
     var ignoreAFTPSyncUploads: Bool? = nil
+    // Optional so jobs and export packages saved earlier keep syncing _aftp_edited files unless enabled.
+    var ignoreAFTPEditedFiles: Bool? = nil
+    // Optional opt-in: skip downloading originals when a matching _aftp_edited JPEG already exists on source.
+    var skipOriginalsWithAFTPEditedSibling: Bool? = nil
     // Optional so jobs and export packages saved earlier keep syncing sub-folders.
     var ignoreSubfolders: Bool? = nil
 
     var ignoresAFTPSyncUploads: Bool {
         get { ignoreAFTPSyncUploads ?? false }
         set { ignoreAFTPSyncUploads = newValue }
+    }
+
+    var ignoresAFTPEditedFiles: Bool {
+        get { ignoreAFTPEditedFiles ?? false }
+        set { ignoreAFTPEditedFiles = newValue ? true : nil }
+    }
+
+    var skipsOriginalsWithAFTPEditedSibling: Bool {
+        get { skipOriginalsWithAFTPEditedSibling ?? false }
+        set { skipOriginalsWithAFTPEditedSibling = newValue ? true : nil }
     }
 
     var ignoresSubfolders: Bool {
@@ -96,7 +110,7 @@ struct FileFilter: Codable, Hashable, Sendable {
         set { useMetadataProgrammingPhotographers = newValue ? true : nil }
     }
 
-    private func filenameValues(_ value: String?) -> [String] {
+    func filenameFilterValues(_ value: String?) -> [String] {
         (value ?? "").split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         }.filter { !$0.isEmpty }
@@ -105,15 +119,21 @@ struct FileFilter: Codable, Hashable, Sendable {
     func includesFilename(path: String) -> Bool {
         if ignoresSubfolders, path.contains("/") { return false }
         let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension.uppercased()
-        if ignoresAFTPSyncUploads, stem.hasSuffix(UploadNaming.standardSuffix.uppercased()) { return false }
-        if filenameValues(excludedFilenamePrefixes).contains(where: { stem.hasPrefix($0) }) { return false }
-        if filenameValues(excludedFilenameSuffixes).contains(where: { stem.hasSuffix($0) }) { return false }
+        let syncSuffix = UploadNaming.standardSuffix.uppercased()
+        let editedSuffix = MetadataAutoDraftSettings.standardEditedSuffix.uppercased()
+        if ignoresAFTPSyncUploads, stem.hasSuffix(syncSuffix) { return false }
+        if ignoresAFTPEditedFiles,
+           (stem.hasSuffix(editedSuffix) || stem.hasSuffix(editedSuffix + syncSuffix)) {
+            return false
+        }
+        if filenameFilterValues(excludedFilenamePrefixes).contains(where: { stem.hasPrefix($0) }) { return false }
+        if filenameFilterValues(excludedFilenameSuffixes).contains(where: { stem.hasSuffix($0) }) { return false }
         if usesMetadataProgrammingPhotographers {
             // An unresolved or empty programmed day must never become "all files".
             guard let prefixes = resolvedProgrammingPrefixes else { return false }
             return prefixes.contains { stem.hasPrefix($0) }
         }
-        let initials = filenameValues(photographerInitials)
+        let initials = filenameFilterValues(photographerInitials)
         // Match the photographer library's camera-prefix convention.
         return initials.isEmpty || initials.contains { stem.hasPrefix($0) }
     }
@@ -162,6 +182,7 @@ extension FileFilter {
         case preset, customExtensions, includeHiddenFiles, recentHours
         case photographerInitials, useMetadataProgrammingPhotographers
         case excludedFilenamePrefixes, excludedFilenameSuffixes, ignoreAFTPSyncUploads
+        case ignoreAFTPEditedFiles, skipOriginalsWithAFTPEditedSibling
         case ignoreSubfolders
     }
 
@@ -176,6 +197,8 @@ extension FileFilter {
         excludedFilenamePrefixes = try container.decodeIfPresent(String.self, forKey: .excludedFilenamePrefixes)
         excludedFilenameSuffixes = try container.decodeIfPresent(String.self, forKey: .excludedFilenameSuffixes)
         ignoreAFTPSyncUploads = try container.decodeIfPresent(Bool.self, forKey: .ignoreAFTPSyncUploads)
+        ignoreAFTPEditedFiles = try container.decodeIfPresent(Bool.self, forKey: .ignoreAFTPEditedFiles)
+        skipOriginalsWithAFTPEditedSibling = try container.decodeIfPresent(Bool.self, forKey: .skipOriginalsWithAFTPEditedSibling)
         ignoreSubfolders = try container.decodeIfPresent(Bool.self, forKey: .ignoreSubfolders)
     }
 
@@ -190,24 +213,90 @@ extension FileFilter {
         try container.encodeIfPresent(excludedFilenamePrefixes, forKey: .excludedFilenamePrefixes)
         try container.encodeIfPresent(excludedFilenameSuffixes, forKey: .excludedFilenameSuffixes)
         try container.encodeIfPresent(ignoreAFTPSyncUploads, forKey: .ignoreAFTPSyncUploads)
+        try container.encodeIfPresent(ignoreAFTPEditedFiles, forKey: .ignoreAFTPEditedFiles)
+        try container.encodeIfPresent(skipOriginalsWithAFTPEditedSibling, forKey: .skipOriginalsWithAFTPEditedSibling)
         try container.encodeIfPresent(ignoreSubfolders, forKey: .ignoreSubfolders)
+    }
+}
+
+/// Fast lookup of source directories that already contain `_aftp_edited` JPEG outputs,
+/// used when `FileFilter.skipsOriginalsWithAFTPEditedSibling` is enabled.
+struct AFTPEditedSiblingIndex: Sendable {
+    private static let jpegExtensions: Set<String> = ["jpg", "jpeg"]
+    private static let photoOrSidecarExtensions: Set<String> =
+        (FilterPreset.photos.extensions ?? []).union(["xmp"])
+    private static let editedSuffixUpper = MetadataAutoDraftSettings.standardEditedSuffix.uppercased()
+    private static let syncSuffixUpper = UploadNaming.standardSuffix.uppercased()
+
+    private let editedTargets: Set<String>
+
+    init(sourcePaths: some Sequence<String>) {
+        var targets: Set<String> = []
+        for path in sourcePaths {
+            let nsPath = path as NSString
+            let filename = nsPath.lastPathComponent as NSString
+            let ext = filename.pathExtension.lowercased()
+            guard Self.jpegExtensions.contains(ext) else { continue }
+            var stem = filename.deletingPathExtension.precomposedStringWithCanonicalMapping.uppercased()
+            if stem.hasSuffix(Self.syncSuffixUpper) {
+                stem = String(stem.dropLast(Self.syncSuffixUpper.count))
+            }
+            guard stem.hasSuffix(Self.editedSuffixUpper) else { continue }
+            let baseStem = String(stem.dropLast(Self.editedSuffixUpper.count))
+            guard !baseStem.isEmpty else { continue }
+            let dir = nsPath.deletingLastPathComponent.precomposedStringWithCanonicalMapping.lowercased()
+            targets.insert("\(dir)/\(baseStem)")
+        }
+        self.editedTargets = targets
+    }
+
+    var isEmpty: Bool { editedTargets.isEmpty }
+
+    func hasEditedSibling(for relativePath: String) -> Bool {
+        guard !editedTargets.isEmpty else { return false }
+        let nsPath = relativePath as NSString
+        let filename = nsPath.lastPathComponent as NSString
+        let extLower = filename.pathExtension.lowercased()
+        guard Self.photoOrSidecarExtensions.contains(extLower) else { return false }
+        let stem = filename.deletingPathExtension.precomposedStringWithCanonicalMapping.uppercased()
+        if stem.hasSuffix(Self.editedSuffixUpper)
+            || stem.hasSuffix(Self.editedSuffixUpper + Self.syncSuffixUpper) {
+            return false
+        }
+        let dir = nsPath.deletingLastPathComponent.precomposedStringWithCanonicalMapping.lowercased()
+        if editedTargets.contains("\(dir)/\(stem)") {
+            return true
+        }
+        if !extLower.isEmpty, editedTargets.contains("\(dir)/\(stem)_\(extLower.uppercased())") {
+            return true
+        }
+        return false
     }
 }
 
 struct UploadNaming: Codable, Hashable, Sendable {
     static let standardSuffix = "_aftpsync"
+    static let standardSyncKeyword = "aftp_sync"
 
     var prefix = ""
     var suffix = ""
-    // Missing in older jobs: keep the shared marker off.
+    // Missing in older jobs: keep the shared markers off.
     var addStandardSuffix: Bool? = nil
+    var addSyncKeyword: Bool? = nil
 
     var addsStandardSuffix: Bool {
         get { addStandardSuffix ?? false }
         set { addStandardSuffix = newValue }
     }
 
-    var isEnabled: Bool { !prefix.isEmpty || !suffix.isEmpty || addsStandardSuffix }
+    var addsSyncKeyword: Bool {
+        get { addSyncKeyword ?? false }
+        set { addSyncKeyword = newValue ? true : nil }
+    }
+
+    var hasFilenameChanges: Bool { !prefix.isEmpty || !suffix.isEmpty || addsStandardSuffix }
+
+    var isEnabled: Bool { hasFilenameChanges || addsSyncKeyword }
 
     var validationMessage: String? {
         let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:"))
@@ -383,6 +472,8 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
     // Optional absence stays off. Writes non-destructive Camera Raw (crs:) draft
     // adjustments when no existing develop edits are present.
     var metadataAutoDraft: MetadataAutoDraftSettings? = nil
+    // Optional follow-up job triggered automatically when this job transfers or renders new files.
+    var triggeredJobID: UUID? = nil
 
     var requiresVersion3MetadataConfiguration: Bool {
         metadataGeocoding != nil || metadataFaceRecognition != nil || metadataAutoDraft != nil
@@ -594,6 +685,262 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
         }
     }
 
+    /// Canonical key for comparing whether two jobs write rendered Auto Edited JPEGs
+    /// to the same local folder.
+    var normalizedAutoEditedFolderKey: String? {
+        guard let path = autoEditedDisplayPath, !path.isEmpty else { return nil }
+        return Self.normalizedLocalFolderKey(path)
+    }
+
+    static func normalizedLocalFolderKey(_ path: String) -> String {
+        URL(fileURLWithPath: path)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+    }
+
+    /// Resolves the effective automatic deletion retention (in hours) for this job's
+    /// Auto Edited folder across all jobs that write rendered files to the same folder.
+    /// The longest retention rule wins (including keeping forever if any sharing job
+    /// has automatic deletion disabled).
+    func effectiveAutoEditedCleanupHours(considering allJobs: [SyncJob]) -> Int? {
+        guard metadataAutoDraft?.rendersEditedCopies == true,
+              let myCleanupHours = targetCleanup?.olderThanHours,
+              let myFolderKey = normalizedAutoEditedFolderKey else {
+            return nil
+        }
+        var maxHours = myCleanupHours
+        for other in allJobs where other.id != id {
+            guard other.metadataAutoDraft?.rendersEditedCopies == true,
+                  other.normalizedAutoEditedFolderKey == myFolderKey else {
+                continue
+            }
+            guard let otherHours = other.targetCleanup?.olderThanHours else {
+                return nil
+            }
+            maxHours = max(maxHours, otherHours)
+        }
+        return maxHours
+    }
+
+    /// Returns `true` if setting `self.triggeredJobID = targetID` would create a trigger loop.
+    func wouldCreateTriggerCycle(triggering targetID: UUID, in allJobs: [SyncJob]) -> Bool {
+        if targetID == id { return true }
+        let jobsByID = Dictionary(uniqueKeysWithValues: allJobs.map { ($0.id, $0) })
+        var visited: Set<UUID> = [id]
+        var cursor: UUID? = targetID
+        while let current = cursor {
+            if !visited.insert(current).inserted {
+                return true
+            }
+            cursor = jobsByID[current]?.triggeredJobID
+        }
+        return false
+    }
+
+    struct LoopPreventionWarning: Equatable, Identifiable, Sendable {
+        enum QuickFix: Equatable, Sendable {
+            case enableIgnoreAFTPEditedFiles
+            case enableEditedSuffixAndIgnore
+        }
+        let id: String
+        let message: String
+        let quickFix: QuickFix?
+    }
+
+    /// Evaluates non-blocking loop-prevention guardrails for this job against other saved jobs.
+    func loopPreventionWarnings(
+        against otherJobs: [SyncJob],
+        serverProfiles: [ServerProfile] = []
+    ) -> [LoopPreventionWarning] {
+        var warnings: [LoopPreventionWarning] = []
+        let resolvedSelf = (try? resolvingServerProfiles(in: serverProfiles)) ?? self
+        let resolvedOthers = otherJobs
+            .filter { $0.id != id }
+            .map { (try? $0.resolvingServerProfiles(in: serverProfiles)) ?? $0 }
+
+        var warnedEditedDownloadGap = false
+
+        // 1. Check cross-job remote-to-local download ↔ local-to-remote upload pairs on the same server/path.
+        if let mySource = resolvedSelf.sourceEndpoint, mySource.kind.isRemote,
+           resolvedSelf.destinationEndpoint?.kind == .local {
+            for other in resolvedOthers {
+                guard let uploadSource = other.sourceEndpoint, uploadSource.kind == .local,
+                      let uploadDest = other.destinationEndpoint, uploadDest.kind.isRemote else {
+                    continue
+                }
+                guard Self.remoteEndpointsCanLoop(
+                    uploadDestination: uploadDest,
+                    downloadSource: mySource,
+                    downloadIgnoresSubfolders: resolvedSelf.filter.ignoresSubfolders
+                ) else { continue }
+
+                let uploadsFromMyAutoEdited = Self.uploadReadsFromAutoEditedFolder(
+                    uploadSource: uploadSource,
+                    downloadJob: resolvedSelf
+                )
+                if !Self.hasLoopProtection(
+                    downloadJob: resolvedSelf,
+                    uploadJob: other,
+                    uploadsFromAutoEdited: uploadsFromMyAutoEdited
+                ) {
+                    if uploadsFromMyAutoEdited {
+                        warnedEditedDownloadGap = true
+                        warnings.append(LoopPreventionWarning(
+                            id: "loop-download-autoedited-\(other.id.uuidString)",
+                            message: "“\(other.name)” uploads rendered Auto Edited photos back to the same server folder, which can cause a download loop. Enable the _aftp_edited filename suffix and “Ignore _aftp_edited files” (or enable _aftpsync on both jobs).",
+                            quickFix: .enableEditedSuffixAndIgnore
+                        ))
+                    } else {
+                        warnings.append(LoopPreventionWarning(
+                            id: "loop-download-upload-\(other.id.uuidString)",
+                            message: "“\(other.name)” uploads back to the same server folder as this download job without matching filename exclusions. Enable “Ignore _aftpsync uploads” or “Ignore _aftp_edited files” (or add matching suffix exclusions) to prevent a sync loop.",
+                            quickFix: nil
+                        ))
+                    }
+                }
+            }
+        } else if let mySource = resolvedSelf.sourceEndpoint, mySource.kind == .local,
+                  let myDest = resolvedSelf.destinationEndpoint, myDest.kind.isRemote {
+            for other in resolvedOthers {
+                guard let downloadSource = other.sourceEndpoint, downloadSource.kind.isRemote,
+                      other.destinationEndpoint?.kind == .local else {
+                    continue
+                }
+                guard Self.remoteEndpointsCanLoop(
+                    uploadDestination: myDest,
+                    downloadSource: downloadSource,
+                    downloadIgnoresSubfolders: other.filter.ignoresSubfolders
+                ) else { continue }
+
+                let uploadsFromOtherAutoEdited = Self.uploadReadsFromAutoEditedFolder(
+                    uploadSource: mySource,
+                    downloadJob: other
+                )
+                if !Self.hasLoopProtection(
+                    downloadJob: other,
+                    uploadJob: resolvedSelf,
+                    uploadsFromAutoEdited: uploadsFromOtherAutoEdited
+                ) {
+                    warnings.append(LoopPreventionWarning(
+                        id: "loop-upload-download-\(other.id.uuidString)",
+                        message: "This upload job writes to the same server folder that “\(other.name)” downloads from, without matching loop exclusions. Add the _aftpsync or _aftp_edited suffix and enable the matching ignore toggle on “\(other.name)”.",
+                        quickFix: nil
+                    ))
+                }
+            }
+        }
+
+        // 2. Single-job check: download job appends _aftp_edited to rendered files, but ignoresAFTPEditedFiles is off.
+        if !warnedEditedDownloadGap,
+           resolvedSelf.sourceEndpoint?.kind.isRemote == true,
+           resolvedSelf.metadataAutoDraft?.rendersEditedCopies == true,
+           resolvedSelf.metadataAutoDraft?.addStandardFilenameSuffix == true,
+           !resolvedSelf.filter.ignoresAFTPEditedFiles {
+            warnings.append(LoopPreventionWarning(
+                id: "loop-self-ignore-edited-off",
+                message: "“Ignore _aftp_edited files” is off in File Filtering. Turn it on if rendered Auto Edited photos will be uploaded back to this server.",
+                quickFix: .enableIgnoreAFTPEditedFiles
+            ))
+        }
+
+        return warnings
+    }
+
+    private static func normalizeRemotePath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "/" else { return "/" }
+        var normalized = trimmed
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    private static func remoteEndpointsCanLoop(
+        uploadDestination: Endpoint,
+        downloadSource: Endpoint,
+        downloadIgnoresSubfolders: Bool
+    ) -> Bool {
+        guard uploadDestination.kind.isRemote, downloadSource.kind.isRemote else { return false }
+        let sameServer: Bool
+        if let p1 = uploadDestination.serverProfileID, let p2 = downloadSource.serverProfileID {
+            sameServer = p1 == p2
+        } else {
+            let h1 = uploadDestination.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let h2 = downloadSource.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            sameServer = !h1.isEmpty && h1 == h2
+                && uploadDestination.kind == downloadSource.kind
+                && uploadDestination.port == downloadSource.port
+        }
+        guard sameServer else { return false }
+        let uploadPath = normalizeRemotePath(uploadDestination.remotePath)
+        let downloadPath = normalizeRemotePath(downloadSource.remotePath)
+        if uploadPath == downloadPath { return true }
+        if downloadIgnoresSubfolders { return false }
+        if downloadPath == "/" { return true }
+        return uploadPath.hasPrefix(downloadPath + "/")
+    }
+
+    private static func uploadReadsFromAutoEditedFolder(
+        uploadSource: Endpoint,
+        downloadJob: SyncJob
+    ) -> Bool {
+        guard uploadSource.kind == .local,
+              !uploadSource.localPath.isEmpty,
+              let editedKey = downloadJob.normalizedAutoEditedFolderKey else {
+            return false
+        }
+        let uploadKey = normalizedLocalFolderKey(uploadSource.localPath)
+        return uploadKey == editedKey || uploadKey.hasPrefix(editedKey + "/")
+    }
+
+    private static func hasLoopProtection(
+        downloadJob: SyncJob,
+        uploadJob: SyncJob,
+        uploadsFromAutoEdited: Bool
+    ) -> Bool {
+        let excludedPrefixes = downloadJob.filter.filenameFilterValues(downloadJob.filter.excludedFilenamePrefixes)
+        let excludedSuffixes = downloadJob.filter.filenameFilterValues(downloadJob.filter.excludedFilenameSuffixes)
+        let uploadNaming = uploadJob.uploadNaming
+
+        if uploadNaming?.addsStandardSuffix == true && downloadJob.filter.ignoresAFTPSyncUploads {
+            return true
+        }
+        if let uploadPrefix = uploadNaming?.prefix.uppercased(), !uploadPrefix.isEmpty,
+           excludedPrefixes.contains(where: { uploadPrefix.hasPrefix($0) }) {
+            return true
+        }
+        if let uploadSuffix = uploadNaming?.suffix.uppercased(), !uploadSuffix.isEmpty,
+           !(uploadNaming?.addsStandardSuffix == true),
+           excludedSuffixes.contains(where: { uploadSuffix.hasSuffix($0) }) {
+            return true
+        }
+        if uploadsFromAutoEdited, let autoDraft = downloadJob.metadataAutoDraft {
+            let uploadAddsTrailingSuffix = (uploadNaming?.addsStandardSuffix == true)
+                || !(uploadNaming?.suffix.isEmpty ?? true)
+            if !uploadAddsTrailingSuffix {
+                if autoDraft.addStandardFilenameSuffix && downloadJob.filter.ignoresAFTPEditedFiles {
+                    return true
+                }
+                let editedSuffix = (autoDraft.customFilenameSuffix
+                    + (autoDraft.addStandardFilenameSuffix ? MetadataAutoDraftSettings.standardEditedSuffix : ""))
+                    .uppercased()
+                if !editedSuffix.isEmpty, excludedSuffixes.contains(where: { editedSuffix.hasSuffix($0) }) {
+                    return true
+                }
+            } else if uploadNaming?.addsStandardSuffix == true
+                        && (uploadNaming?.suffix.isEmpty ?? true)
+                        && autoDraft.addStandardFilenameSuffix
+                        && downloadJob.filter.ignoresAFTPEditedFiles {
+                return true
+            }
+        }
+        return false
+    }
+
     var destinationEndpoint: Endpoint? {
         switch direction {
         case .leftToRight: right
@@ -669,7 +1016,7 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
         if intervalSeconds < 5 { return "The interval must be at least 5 seconds." }
         if let uploadNaming, uploadNaming.isEnabled {
             guard supportsUploadNaming else {
-                return "Upload filename changes require a one-way job from a local folder to a server. Clear the upload prefix and suffix and turn off the _aftpsync suffix before changing direction."
+                return "Upload filename and keyword options require a one-way job from a local folder to a server. Clear the upload prefix and suffix and turn off the _aftpsync suffix and aftp_sync keyword before changing direction."
             }
             if let message = uploadNaming.validationMessage { return message }
         }
@@ -683,7 +1030,10 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
             guard targetCleanup.olderThanHours > recentHours else {
                 return "The cleanup age must be greater than the source file-age window."
             }
-            if left.kind == .local, right.kind == .local {
+            if triggeredJobID == id {
+            return "A sync job cannot trigger itself."
+        }
+        if left.kind == .local, right.kind == .local {
                 let leftURL = URL(fileURLWithPath: left.localPath).standardizedFileURL.resolvingSymlinksInPath()
                 let rightURL = URL(fileURLWithPath: right.localPath).standardizedFileURL.resolvingSymlinksInPath()
                 let foldersOverlap = leftURL == rightURL
@@ -766,6 +1116,9 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
             }
             if let message = metadataAutomation.validationMessage { return message }
         }
+        if triggeredJobID == id {
+            return "A sync job cannot trigger itself."
+        }
         if left.kind == .local, right.kind == .local {
             let leftURL = URL(fileURLWithPath: left.localPath).standardizedFileURL.resolvingSymlinksInPath()
             let rightURL = URL(fileURLWithPath: right.localPath).standardizedFileURL.resolvingSymlinksInPath()
@@ -788,7 +1141,7 @@ extension SyncJob {
         case verifyFileSizes, verifyMatchingFileContents, overwriteCaseVariantDownloads
         case uploadNaming, targetCleanup, processedFolder, processedFilesLocation
         case sortProcessedFilesByPhotographer, metadataAutomation, metadataProcessingTimeZoneIdentifier, metadataGeocoding
-        case metadataFaceRecognition, metadataAutoDraft
+        case metadataFaceRecognition, metadataAutoDraft, triggeredJobID
     }
 
     init(from decoder: Decoder) throws {
@@ -846,6 +1199,7 @@ extension SyncJob {
         processedFilesLocation = try container.decodeIfPresent(ProcessedFilesLocation.self, forKey: .processedFilesLocation)
         sortProcessedFilesByPhotographer = try container.decodeIfPresent(Bool.self, forKey: .sortProcessedFilesByPhotographer)
         metadataAutomation = try container.decodeIfPresent(MetadataAutomation.self, forKey: .metadataAutomation)
+        triggeredJobID = try container.decodeIfPresent(UUID.self, forKey: .triggeredJobID)
         try validateMetadataGeocodingContext()
         try validateMetadataFaceRecognitionContext()
         try validateMetadataAutoDraftContext()
@@ -881,6 +1235,7 @@ extension SyncJob {
         try container.encodeIfPresent(metadataGeocoding, forKey: .metadataGeocoding)
         try container.encodeIfPresent(metadataFaceRecognition, forKey: .metadataFaceRecognition)
         try container.encodeIfPresent(metadataAutoDraft, forKey: .metadataAutoDraft)
+        try container.encodeIfPresent(triggeredJobID, forKey: .triggeredJobID)
     }
 }
 
@@ -945,6 +1300,7 @@ struct SyncResult: Equatable, Sendable {
     let transferred: Int
     let deleted: Int
     let processed: Int
+    let renderedAutoEdited: Int
     let conflicts: [String]
     let metadataReport: MetadataRunReport
     let pendingSourceFiles: [String]
@@ -953,6 +1309,7 @@ struct SyncResult: Equatable, Sendable {
         transferred: Int,
         deleted: Int,
         processed: Int = 0,
+        renderedAutoEdited: Int = 0,
         conflicts: [String] = [],
         metadataReport: MetadataRunReport = .empty,
         pendingSourceFiles: [String] = []
@@ -960,6 +1317,7 @@ struct SyncResult: Equatable, Sendable {
         self.transferred = transferred
         self.deleted = deleted
         self.processed = processed
+        self.renderedAutoEdited = renderedAutoEdited
         self.conflicts = conflicts
         self.metadataReport = metadataReport
         self.pendingSourceFiles = pendingSourceFiles
@@ -969,6 +1327,7 @@ struct SyncResult: Equatable, Sendable {
         transferred > 0
             || deleted > 0
             || processed > 0
+            || renderedAutoEdited > 0
             || !conflicts.isEmpty
             || metadataReport.hasActivity
             || !pendingSourceFiles.isEmpty
@@ -1009,6 +1368,7 @@ struct SyncResult: Equatable, Sendable {
             transferred: transferred + other.transferred,
             deleted: deleted + other.deleted,
             processed: processed + other.processed,
+            renderedAutoEdited: renderedAutoEdited + other.renderedAutoEdited,
             conflicts: Array(Set(conflicts).union(other.conflicts)).sorted(),
             metadataReport: combinedMetadataReport,
             pendingSourceFiles: Array(Set(pendingSourceFiles).union(other.pendingSourceFiles)).sorted()

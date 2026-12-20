@@ -528,6 +528,21 @@ struct MetadataProcessingFingerprint: Codable, Equatable, Sendable {
                 canonical.append(autoDraft.renderedLocation == .customFolder ? autoDraft.renderedFolder?.localPath : nil)
                 canonical.append(String(autoDraft.jpegQuality))
                 canonical.append(autoDraft.maxLongEdge.map(String.init))
+                let renderedKeywords = autoDraft.effectiveRenderedKeywords
+                let renderedDescriptionSuffix = autoDraft.normalizedRenderedDescriptionSuffix
+                if !renderedKeywords.isEmpty || !renderedDescriptionSuffix.isEmpty {
+                    canonical.append("auto-draft-render-metadata-v1")
+                    canonical.append(String(renderedKeywords.count))
+                    for keyword in renderedKeywords {
+                        canonical.append(keyword)
+                    }
+                    canonical.append(renderedDescriptionSuffix)
+                }
+                if autoDraft.addStandardFilenameSuffix || !autoDraft.customFilenameSuffix.isEmpty {
+                    canonical.append("auto-draft-render-naming-v1")
+                    canonical.append(autoDraft.addStandardFilenameSuffix)
+                    canonical.append(autoDraft.customFilenameSuffix)
+                }
             }
         }
         return canonical.finalize()

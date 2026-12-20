@@ -262,6 +262,188 @@ struct MetadataTemplateKeywordsEditor: View {
     }
 }
 
+/// Chip-based plain keyword editor (without template variables) with typeahead
+/// and structured keyword picker support, used for Auto Edited JPEG custom keywords.
+struct PlainKeywordsEditor: View {
+    let title: String
+    @Binding var keywords: [String]
+    let footnote: String
+    var identifierPrefix = "plain-keywords"
+    var maxCount = MetadataAutoDraftSettings.maximumRenderedKeywordCount
+    var maxUTF8Bytes = MetadataAutoDraftSettings.maximumRenderedKeywordUTF8Bytes
+
+    @ObservedObject private var library = StructuredKeywordLibraryStore.shared
+    @State private var inputText = ""
+    @State private var inputIsFocused = false
+    @State private var suggestions: [KeywordSuggestion] = []
+    @State private var highlightedIndex: Int?
+    @State private var message: String?
+    @State private var messageTask: Task<Void, Never>?
+    @State private var showingPicker = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(title)
+                Spacer()
+                Button { showingPicker = true } label: { Image(systemName: "list.bullet.indent") }
+                    .buttonStyle(.borderless)
+                    .help("Choose from structured keywords")
+                    .accessibilityLabel("Structured Keywords")
+                    .accessibilityIdentifier("\(identifierPrefix)-structured")
+            }
+
+            if keywords.isEmpty {
+                Text("No additional keywords").font(.caption).foregroundStyle(.secondary)
+            } else {
+                KeywordFlowLayout(spacing: 4) {
+                    ForEach(Array(keywords.enumerated()), id: \.offset) { index, keyword in
+                        KeywordChip(keyword: keyword) { remove(at: index) }
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("\(identifierPrefix)-chips")
+            }
+
+            HStack(spacing: 6) {
+                KeywordTypeaheadField(
+                    text: $inputText,
+                    placeholder: "Add keyword",
+                    identifier: "\(identifierPrefix)-input",
+                    isFocused: $inputIsFocused,
+                    onSubmit: { addTypedKeywords(useHighlightedSuggestion: true) },
+                    onArrowDown: { moveHighlight(by: 1) },
+                    onArrowUp: { moveHighlight(by: -1) },
+                    onEscape: { dismissSuggestions() }
+                )
+                .frame(height: 22)
+                .popover(
+                    isPresented: Binding(get: { inputIsFocused && !suggestions.isEmpty }, set: { _ in }),
+                    attachmentAnchor: .rect(.bounds),
+                    arrowEdge: .bottom
+                ) {
+                    KeywordSuggestionsList(
+                        suggestions: suggestions,
+                        highlightedIndex: $highlightedIndex,
+                        onSelect: commit
+                    )
+                }
+
+                if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button("Add") { addTypedKeywords(useHighlightedSuggestion: false) }
+                        .controlSize(.small)
+                        .accessibilityIdentifier("\(identifierPrefix)-add")
+                }
+            }
+
+            if let message {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(footnote).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("\(identifierPrefix)-editor")
+        .onChange(of: inputText) { _, text in
+            if text.contains(",") || text.contains(";") {
+                addTypedKeywords(useHighlightedSuggestion: false)
+            } else {
+                updateSuggestions(for: text)
+            }
+        }
+        .onChange(of: inputIsFocused) { wasFocused, isFocused in
+            if wasFocused && !isFocused && suggestions.isEmpty
+                && !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                addTypedKeywords(useHighlightedSuggestion: false)
+            }
+        }
+        .onAppear { library.reload() }
+        .sheet(isPresented: $showingPicker) {
+            StructuredKeywordsPickerSheet(library: library, currentKeywords: keywords) { add($0) }
+        }
+    }
+
+    private func addTypedKeywords(useHighlightedSuggestion: Bool) {
+        if useHighlightedSuggestion, let index = highlightedIndex, index < suggestions.count {
+            commit(suggestions[index])
+            return
+        }
+        let parts = MetadataTemplateKeywordsDraft.parts(of: inputText)
+        guard !parts.isEmpty else { inputText = ""; return }
+        if add(parts) { inputText = "" }
+    }
+
+    private func commit(_ suggestion: KeywordSuggestion) {
+        let values = library.catalog.activation(forName: suggestion.value) ?? [suggestion.value]
+        if add(values) { inputText = "" }
+    }
+
+    @discardableResult
+    private func add(_ values: [String]) -> Bool {
+        for value in values {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.utf8.count > maxUTF8Bytes {
+                show("Each keyword must be \(maxUTF8Bytes) UTF-8 bytes or fewer.")
+                return false
+            }
+            if !MetadataAutoDraftSettings.isValidXMLText(trimmed) {
+                show("Keywords cannot contain unsupported control characters.")
+                return false
+            }
+        }
+        let combined = MetadataAutoDraftSettings.normalizedKeywords(keywords + values)
+        guard combined.count <= maxCount else {
+            show("You can add at most \(maxCount) custom keywords.")
+            return false
+        }
+        keywords = combined
+        message = nil
+        dismissSuggestions()
+        return true
+    }
+
+    private func remove(at index: Int) {
+        var updated = keywords
+        guard updated.indices.contains(index) else { return }
+        updated.remove(at: index)
+        keywords = updated
+    }
+
+    private func show(_ text: String) {
+        message = text
+        messageTask?.cancel()
+        messageTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            message = nil
+        }
+    }
+
+    private func updateSuggestions(for text: String) {
+        suggestions = library.catalog.suggestions(for: text)
+        if suggestions.isEmpty { highlightedIndex = nil }
+        else if let index = highlightedIndex, index >= suggestions.count { highlightedIndex = nil }
+    }
+
+    private func moveHighlight(by delta: Int) {
+        guard !suggestions.isEmpty else { return }
+        switch highlightedIndex {
+        case nil: highlightedIndex = delta > 0 ? 0 : suggestions.count - 1
+        case let current?:
+            let next = current + delta
+            highlightedIndex = next < 0 ? nil : (next >= suggestions.count ? 0 : next)
+        }
+    }
+
+    private func dismissSuggestions() {
+        suggestions = []
+        highlightedIndex = nil
+    }
+}
+
 private struct KeywordChip: View {
     let keyword: String
     let onRemove: () -> Void

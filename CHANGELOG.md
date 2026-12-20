@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.3.0 — 2026-12-20
+
+- Add **Auto Edited JPEG metadata** options under **Processing → Auto Edited JPEG output** (applied exclusively to rendered Auto Edited JPEGs, leaving synced originals untouched):
+  - Add one or multiple custom keywords (with chip editor, comma/semicolon entry, and structured keyword typeahead/picker) plus a separate opt-in **Add `aftp_edited` keyword** toggle.
+  - Append optional text to IPTC and XMP descriptions with an automatic single space separating it from any existing description (and no leading space when the description is empty).
+- Add round-trip **Download → Auto Edit → Upload to same FTP** workflow features:
+  - Add **Add standard `_aftp_edited` suffix** and optional custom filename suffix controls for rendered Auto Edited JPEGs (placed after RAW+JPEG disambiguators and before `.jpg`, with double-append protection and filename safety checks).
+  - Add **Ignore `_aftp_edited` files** and opt-in **Skip originals that already have an `_aftp_edited` copy** toggles under **File Filtering & Deletion**.
+  - Add a separate opt-in **Add `aftp_sync` keyword** toggle under **Upload filenames & metadata** that appends `aftp_sync` to staged photo copies (or staged RAW XMP sidecars) without modifying local source files or triggering re-uploads.
+  - Stamp rendered Auto Edited JPEGs with their render time as the file modification date while preserving original EXIF capture dates.
+  - Extend automatic target deletion to clean up expired rendered Auto Edited JPEGs, honoring the longest retention rule across any jobs sharing the same Auto Edited folder (and pausing Auto Edited deletion if any sharing job keeps files indefinitely).
+  - Add **chained event-driven job triggering** (**After new files, trigger job**) to immediately run a follow-up upload job whenever new files are transferred or rendered, with cycle prevention and coalesced follow-up passes.
+  - Add an inline **loop-prevention guardrail** banner in Sync Job Settings when same-server download and upload jobs lack matching exclusions, with one-click quick fixes.
+
 ## 3.2.2 — 2026-12-19
 
 - Improve **Auto Draft** face exposure prioritization and white balance accuracy (synced with Aagedal Photo Agent):

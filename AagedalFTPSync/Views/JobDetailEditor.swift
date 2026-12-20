@@ -43,6 +43,33 @@ struct JobDetailEditor: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
 
+            let loopWarnings = currentLoopPreventionWarnings
+            if !loopWarnings.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(loopWarnings) { warning in
+                        HStack(alignment: .center, spacing: 10) {
+                            Label(warning.message, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .labelStyle(AccessibleStatusLabelStyle(symbolColor: .orange))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            if let quickFix = warning.quickFix {
+                                Button(quickFixTitle(for: quickFix)) {
+                                    applyLoopQuickFix(quickFix)
+                                }
+                                .controlSize(.small)
+                                .accessibilityIdentifier("loop-prevention-quick-fix")
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.10))
+                .accessibilityIdentifier("loop-prevention-banner")
+                Divider()
+            }
+
             Group {
                 switch selectedSettingsTab {
                 case .serverAndSync: serverAndSyncSettings
@@ -220,6 +247,19 @@ struct JobDetailEditor: View {
                 .help("Wait this long after a sync finishes before checking again.")
                 Toggle("Enable automatically on app launch", isOn: startOnAppLaunchBinding)
                     .help("Enable automatic syncing for this job each time the app opens.")
+
+                if !triggerableJobs.isEmpty || draft.triggeredJobID != nil {
+                    Picker("After new files, trigger job", selection: triggeredJobBinding) {
+                        Text("None").tag(UUID?.none)
+                        ForEach(triggerableJobs) { candidate in
+                            Text(candidate.name).tag(Optional(candidate.id))
+                        }
+                    }
+                    .accessibilityIdentifier("triggered-job-picker")
+                    Text("Immediately runs the selected job whenever this job transfers or renders new files, even if the triggered job's own timer is off.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("Display") {
@@ -549,7 +589,76 @@ struct JobDetailEditor: View {
                     }
                     .accessibilityIdentifier("auto-draft-max-long-edge")
 
-                    Text("Renders sRGB JPEGs with Aagedal Photo Agent's Metal develop pipeline and copies EXIF, IPTC, and XMP metadata (including scheduled metadata, geocoding, and recognized people).")
+                    Toggle("Add standard _aftp_edited suffix", isOn: autoDraftAddStandardSuffixBinding)
+                        .accessibilityIdentifier("auto-draft-standard-suffix")
+
+                    TextField("Custom filename suffix", text: autoDraftCustomFilenameSuffixBinding, prompt: Text("Optional, e.g. _EDITED"))
+                        .accessibilityIdentifier("auto-draft-custom-suffix")
+
+                    if autoDraft.addStandardFilenameSuffix || !autoDraft.customFilenameSuffix.isEmpty {
+                        let example = AutoDevelopImageRenderer.renderedRelativePath(
+                            for: "TA_001.JPG",
+                            allCandidatePaths: ["TA_001.JPG"],
+                            settings: autoDraft
+                        )
+                        LabeledContent("Filename example", value: "TA_001.JPG → \(example)")
+                    }
+
+                    Text("Adds suffix text before .jpg (and after RAW/JPEG disambiguators). Enable “Ignore _aftp_edited files” in File Filtering when uploading rendered JPEGs back to the same server.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Toggle("Add aftp_edited keyword", isOn: autoDraftAddStandardEditedKeywordBinding)
+                        .accessibilityIdentifier("auto-draft-standard-edited-keyword")
+                    Text("Appends the aftp_edited keyword to IPTC and XMP on rendered Auto Edited JPEGs only. Off by default.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    PlainKeywordsEditor(
+                        title: "Additional keywords",
+                        keywords: autoDraftRenderedKeywordsBinding,
+                        footnote: "Press Return, or type a comma or semicolon, to add custom keywords to rendered Auto Edited JPEGs only.",
+                        identifierPrefix: "auto-draft-rendered-keywords"
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField(
+                            "Append to description",
+                            text: autoDraftRenderedDescriptionSuffixBinding,
+                            prompt: Text("Optional text, e.g. (Auto edited)"),
+                            axis: .vertical
+                        )
+                        .lineLimit(1...3)
+                        .accessibilityIdentifier("auto-draft-rendered-description-suffix")
+
+                        let suffix = autoDraft.normalizedRenderedDescriptionSuffix
+                        if suffix.utf8.count > MetadataAutoDraftSettings.maximumRenderedDescriptionSuffixUTF8Bytes {
+                            Label(
+                                MetadataAutoDraftSettingsError.renderedDescriptionSuffixTooLong.localizedDescription,
+                                systemImage: "exclamationmark.triangle"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        } else if !MetadataAutoDraftSettings.isValidXMLText(suffix) {
+                            Label(
+                                MetadataAutoDraftSettingsError.invalidRenderedMetadataText.localizedDescription,
+                                systemImage: "exclamationmark.triangle"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        } else if !suffix.isEmpty {
+                            let example = AutoDevelopImageRenderer.appendingDescriptionSuffix(suffix, to: "Main description.")
+                            Text("Appended to rendered Auto Edited JPEGs only with an automatic space. Example: “\(example)”")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Optional text appended to IPTC and XMP description on rendered Auto Edited JPEGs only, with an automatic space after any existing description.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Text("Renders sRGB JPEGs with Aagedal Photo Agent's Metal develop pipeline, copies EXIF (preserving capture date), IPTC, and XMP metadata, and stamps the file modification date to the render time.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -639,6 +748,20 @@ struct JobDetailEditor: View {
                 ))
                 Text("Skips files ending in _aftpsync before the extension, including uploads from other app users. Off by default.")
                     .font(.caption).foregroundStyle(.secondary)
+                Toggle("Ignore _aftp_edited files", isOn: Binding(
+                    get: { session.draft.filter.ignoresAFTPEditedFiles },
+                    set: { session.draft.filter.ignoresAFTPEditedFiles = $0 }
+                ))
+                .accessibilityIdentifier("ignore-aftp-edited-toggle")
+                Text("Skips files ending in _aftp_edited (or _aftp_edited_aftpsync) before the extension. Enable this when Auto Edited JPEGs are uploaded back to the same server. Off by default.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Skip originals that already have an _aftp_edited copy", isOn: Binding(
+                    get: { session.draft.filter.skipsOriginalsWithAFTPEditedSibling },
+                    set: { session.draft.filter.skipsOriginalsWithAFTPEditedSibling = $0 }
+                ))
+                .accessibilityIdentifier("skip-originals-with-edited-sibling-toggle")
+                Text("Skips downloading a photo when the same source folder already contains a matching _aftp_edited JPEG. Useful across multiple stations or after resetting local files. Off by default.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Ignore sub-folders", isOn: Binding(
                     get: { session.draft.filter.ignoresSubfolders },
                     set: { session.draft.filter.ignoresSubfolders = $0 }
@@ -656,9 +779,13 @@ struct JobDetailEditor: View {
             }
 
             if draft.supportsUploadNaming || draft.uploadNaming?.isEnabled == true {
-                Section("Upload filenames") {
+                Section("Upload filenames & metadata") {
                     Toggle("Add standard _aftpsync suffix", isOn: uploadStandardSuffixBinding)
                     Text("Adds _aftpsync after any custom suffix and before the extension. Enable “Ignore _aftpsync uploads” on download jobs to exclude marked uploads from all users. Off by default.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Add aftp_sync keyword", isOn: uploadSyncKeywordBinding)
+                        .accessibilityIdentifier("upload-sync-keyword-toggle")
+                    Text("Appends the aftp_sync keyword to IPTC and XMP on uploaded photo copies (or XMP sidecars for RAW). Local source files stay untouched. Off by default.")
                         .font(.caption).foregroundStyle(.secondary)
                     TextField("Upload prefix", text: uploadNamingBinding(\.prefix), prompt: Text("EDITED_"))
                     TextField("Upload suffix", text: uploadNamingBinding(\.suffix), prompt: Text("_EDITED"))
@@ -694,6 +821,21 @@ struct JobDetailEditor: View {
                     .accessibilityLabel("Target cleanup age")
                     Text("Cleanup removes only matching file types from the local target and never touches the source. RAW files and their XMP sidecars are removed together. The deletion age must be greater than the source file-age window.")
                         .font(.caption).foregroundStyle(.secondary)
+                    if draft.metadataAutoDraft?.rendersEditedCopies == true {
+                        let effectiveAutoEditedHours = draft.effectiveAutoEditedCleanupHours(considering: store.jobs)
+                        if let effectiveAutoEditedHours {
+                            if effectiveAutoEditedHours != draft.targetCleanup?.olderThanHours {
+                                Text("Rendered Auto Edited JPEGs in the shared folder follow the longest retention rule across jobs (\(effectiveAutoEditedHours) hours).")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text("Rendered Auto Edited JPEGs also follow this automatic deletion age.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("Auto Edited folder cleanup is paused because another job writing to the same folder keeps files indefinitely.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 } else if !hasLocalOneWayTarget {
                     Text("Automatic cleanup is available for one-way jobs whose target is a local folder.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -924,6 +1066,17 @@ struct JobDetailEditor: View {
         )
     }
 
+    private var uploadSyncKeywordBinding: Binding<Bool> {
+        Binding(
+            get: { session.draft.uploadNaming?.addsSyncKeyword ?? false },
+            set: {
+                var naming = session.draft.uploadNaming ?? UploadNaming()
+                naming.addsSyncKeyword = $0
+                session.draft.uploadNaming = naming.isEnabled ? naming : nil
+            }
+        )
+    }
+
     private var metadataStatus: String {
         guard let metadata = currentMetadataAutomation else { return "Not configured" }
         let profiles = metadata.photographers.count == 1
@@ -1023,6 +1176,94 @@ struct JobDetailEditor: View {
                 draft.metadataAutoDraft?.maxLongEdge = value == 0 ? nil : value
             }
         )
+    }
+
+    private var autoDraftRenderedKeywordsBinding: Binding<[String]> {
+        Binding(
+            get: { draft.metadataAutoDraft?.renderedKeywords ?? [] },
+            set: { keywords in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.renderedKeywords = MetadataAutoDraftSettings.normalizedKeywords(keywords)
+            }
+        )
+    }
+
+    private var autoDraftRenderedDescriptionSuffixBinding: Binding<String> {
+        Binding(
+            get: { draft.metadataAutoDraft?.renderedDescriptionSuffix ?? "" },
+            set: { suffix in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.renderedDescriptionSuffix = suffix
+            }
+        )
+    }
+
+    private var autoDraftAddStandardSuffixBinding: Binding<Bool> {
+        Binding(
+            get: { draft.metadataAutoDraft?.addStandardFilenameSuffix ?? false },
+            set: { enabled in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.addStandardFilenameSuffix = enabled
+            }
+        )
+    }
+
+    private var autoDraftAddStandardEditedKeywordBinding: Binding<Bool> {
+        Binding(
+            get: { draft.metadataAutoDraft?.addStandardEditedKeyword ?? false },
+            set: { enabled in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.addStandardEditedKeyword = enabled
+            }
+        )
+    }
+
+    private var autoDraftCustomFilenameSuffixBinding: Binding<String> {
+        Binding(
+            get: { draft.metadataAutoDraft?.customFilenameSuffix ?? "" },
+            set: { suffix in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.customFilenameSuffix = suffix
+            }
+        )
+    }
+
+    private var triggerableJobs: [SyncJob] {
+        store.jobs
+            .filter { candidate in
+                candidate.id != draft.id && !draft.wouldCreateTriggerCycle(triggering: candidate.id, in: store.jobs)
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private var triggeredJobBinding: Binding<UUID?> {
+        Binding(
+            get: { draft.triggeredJobID },
+            set: { draft.triggeredJobID = $0 }
+        )
+    }
+
+    private var currentLoopPreventionWarnings: [SyncJob.LoopPreventionWarning] {
+        draft.loopPreventionWarnings(against: store.jobs, serverProfiles: store.serverProfiles)
+    }
+
+    private func quickFixTitle(for quickFix: SyncJob.LoopPreventionWarning.QuickFix) -> String {
+        switch quickFix {
+        case .enableIgnoreAFTPEditedFiles:
+            "Turn On Ignore _aftp_edited"
+        case .enableEditedSuffixAndIgnore:
+            "Enable _aftp_edited Protection"
+        }
+    }
+
+    private func applyLoopQuickFix(_ quickFix: SyncJob.LoopPreventionWarning.QuickFix) {
+        switch quickFix {
+        case .enableIgnoreAFTPEditedFiles:
+            draft.filter.ignoresAFTPEditedFiles = true
+        case .enableEditedSuffixAndIgnore:
+            draft.metadataAutoDraft?.addStandardFilenameSuffix = true
+            draft.filter.ignoresAFTPEditedFiles = true
+        }
     }
 
     private var autoDraftMaxLongEdgeChoices: [Int] {
