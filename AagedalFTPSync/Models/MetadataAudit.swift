@@ -528,7 +528,7 @@ struct MetadataProcessingFingerprint: Codable, Equatable, Sendable {
                 canonical.append(autoDraft.renderedLocation == .customFolder ? autoDraft.renderedFolder?.localPath : nil)
                 canonical.append(String(autoDraft.jpegQuality))
                 canonical.append(autoDraft.maxLongEdge.map(String.init))
-                let renderedKeywords = autoDraft.normalizedRenderedKeywords
+                let renderedKeywords = autoDraft.effectiveRenderedKeywords
                 let renderedDescriptionSuffix = autoDraft.normalizedRenderedDescriptionSuffix
                 if !renderedKeywords.isEmpty || !renderedDescriptionSuffix.isEmpty {
                     canonical.append("auto-draft-render-metadata-v1")

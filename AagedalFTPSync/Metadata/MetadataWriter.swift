@@ -49,6 +49,91 @@ enum MetadataWriter {
         (relativePath as NSString).deletingPathExtension + ".xmp"
     }
 
+    static func supportsKeywordAppending(for relativePath: String) -> Bool {
+        guard let photoExtensions = FilterPreset.photos.extensions else { return false }
+        return photoExtensions.contains(
+            URL(fileURLWithPath: relativePath).pathExtension.lowercased()
+        )
+    }
+
+    /// Appends unique keywords to a staged photo (IPTC + XMP for embedded formats, or XMP sidecar for RAW)
+    /// without altering existing metadata or rewriting files that already contain every keyword.
+    static func appendKeywords(
+        _ keywords: [String],
+        to fileURL: URL,
+        relativePath: String
+    ) throws -> WriteResult {
+        let additions = MetadataAutoDraftSettings.normalizedKeywords(keywords)
+        guard !additions.isEmpty, supportsKeywordAppending(for: relativePath) else {
+            return .embedded(size: try fileSize(at: fileURL), warnings: [])
+        }
+        if usesXMPSidecar(for: relativePath) {
+            let sidecarURL = fileURL.deletingPathExtension().appendingPathExtension("xmp")
+            let hadSidecar = FileManager.default.fileExists(atPath: sidecarURL.path)
+            var xmp = try readExistingGeocodingSidecar(at: fileURL) ?? XMPData()
+            var warnings: [String] = []
+            if !hadSidecar,
+               var metadata = try? ImageMetadata.read(from: fileURL) {
+                warnings.append(contentsOf: metadata.warnings)
+                metadata.syncIPTCToXMP()
+                xmp = metadata.xmp ?? xmp
+                if xmpGPSPosition(xmp) == nil,
+                   let embeddedPosition = embeddedGPSPosition(metadata) {
+                    setGPS(embeddedPosition, on: &xmp)
+                }
+            }
+            let merged = appendingUnique(additions, to: xmp.subject)
+            if hadSidecar && merged == xmp.subject {
+                return .sidecar(
+                    localURL: sidecarURL,
+                    size: try fileSize(at: sidecarURL),
+                    warnings: uniqueWarnings(warnings)
+                )
+            }
+            xmp.subject = merged
+            let serialized = Data(XMPWriter.generateXML(xmp).utf8)
+            do {
+                try MetadataXMPValidation.validate(serialized)
+            } catch {
+                throw AppError.invalidConfiguration("The updated XMP sidecar exceeds metadata safety limits.")
+            }
+            try XMPSidecar.write(xmp, to: sidecarURL)
+            return .sidecar(
+                localURL: sidecarURL,
+                size: try fileSize(at: sidecarURL),
+                warnings: uniqueWarnings(warnings)
+            )
+        }
+
+        var metadata = try ImageMetadata.read(from: fileURL)
+        let readWarnings = metadata.warnings
+        metadata.iptc = try utf8IPTCForWriting(metadata.iptc)
+        var xmp = metadata.xmp ?? XMPData()
+
+        let baseXMPKeywords = xmp.subject.isEmpty ? metadata.iptc.keywords : xmp.subject
+        let mergedXMPKeywords = appendingUnique(additions, to: baseXMPKeywords)
+
+        let maxIPTCKeywordBytes = IPTCTag.keywords.maxLength
+            ?? MetadataAutoDraftSettings.maximumRenderedKeywordUTF8Bytes
+        let baseIPTCKeywords = metadata.iptc.keywords.isEmpty
+            ? mergedXMPKeywords.filter { $0.utf8.count <= maxIPTCKeywordBytes }
+            : metadata.iptc.keywords
+        let mergedIPTCKeywords = appendingUnique(additions, to: baseIPTCKeywords)
+            .filter { $0.utf8.count <= maxIPTCKeywordBytes }
+
+        if mergedXMPKeywords == xmp.subject && mergedIPTCKeywords == metadata.iptc.keywords {
+            return .embedded(size: try fileSize(at: fileURL), warnings: uniqueWarnings(readWarnings))
+        }
+
+        xmp.subject = mergedXMPKeywords
+        if mergedIPTCKeywords != metadata.iptc.keywords {
+            try metadata.iptc.setValues(mergedIPTCKeywords, for: .keywords)
+        }
+        metadata.xmp = xmp
+        let writeWarnings = try metadata.write(to: fileURL)
+        return .embedded(size: try fileSize(at: fileURL), warnings: uniqueWarnings(readWarnings + writeWarnings))
+    }
+
     /// In-memory preview values only. Keep carriers separate when embedded IPTC
     /// and XMP disagree; neither is silently presented as the sole existing value.
     struct ExistingFieldsSnapshot: Equatable, Sendable {

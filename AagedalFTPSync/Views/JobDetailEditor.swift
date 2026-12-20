@@ -608,6 +608,12 @@ struct JobDetailEditor: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
+                    Toggle("Add aftp_edited keyword", isOn: autoDraftAddStandardEditedKeywordBinding)
+                        .accessibilityIdentifier("auto-draft-standard-edited-keyword")
+                    Text("Appends the aftp_edited keyword to IPTC and XMP on rendered Auto Edited JPEGs only. Off by default.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     PlainKeywordsEditor(
                         title: "Additional keywords",
                         keywords: autoDraftRenderedKeywordsBinding,
@@ -773,9 +779,13 @@ struct JobDetailEditor: View {
             }
 
             if draft.supportsUploadNaming || draft.uploadNaming?.isEnabled == true {
-                Section("Upload filenames") {
+                Section("Upload filenames & metadata") {
                     Toggle("Add standard _aftpsync suffix", isOn: uploadStandardSuffixBinding)
                     Text("Adds _aftpsync after any custom suffix and before the extension. Enable “Ignore _aftpsync uploads” on download jobs to exclude marked uploads from all users. Off by default.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Add aftp_sync keyword", isOn: uploadSyncKeywordBinding)
+                        .accessibilityIdentifier("upload-sync-keyword-toggle")
+                    Text("Appends the aftp_sync keyword to IPTC and XMP on uploaded photo copies (or XMP sidecars for RAW). Local source files stay untouched. Off by default.")
                         .font(.caption).foregroundStyle(.secondary)
                     TextField("Upload prefix", text: uploadNamingBinding(\.prefix), prompt: Text("EDITED_"))
                     TextField("Upload suffix", text: uploadNamingBinding(\.suffix), prompt: Text("_EDITED"))
@@ -1056,6 +1066,17 @@ struct JobDetailEditor: View {
         )
     }
 
+    private var uploadSyncKeywordBinding: Binding<Bool> {
+        Binding(
+            get: { session.draft.uploadNaming?.addsSyncKeyword ?? false },
+            set: {
+                var naming = session.draft.uploadNaming ?? UploadNaming()
+                naming.addsSyncKeyword = $0
+                session.draft.uploadNaming = naming.isEnabled ? naming : nil
+            }
+        )
+    }
+
     private var metadataStatus: String {
         guard let metadata = currentMetadataAutomation else { return "Not configured" }
         let profiles = metadata.photographers.count == 1
@@ -1183,6 +1204,16 @@ struct JobDetailEditor: View {
             set: { enabled in
                 guard draft.metadataAutoDraft != nil else { return }
                 draft.metadataAutoDraft?.addStandardFilenameSuffix = enabled
+            }
+        )
+    }
+
+    private var autoDraftAddStandardEditedKeywordBinding: Binding<Bool> {
+        Binding(
+            get: { draft.metadataAutoDraft?.addStandardEditedKeyword ?? false },
+            set: { enabled in
+                guard draft.metadataAutoDraft != nil else { return }
+                draft.metadataAutoDraft?.addStandardEditedKeyword = enabled
             }
         )
     }

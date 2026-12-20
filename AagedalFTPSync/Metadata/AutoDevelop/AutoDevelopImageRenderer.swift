@@ -726,7 +726,7 @@ actor AutoDevelopImageRenderer {
         metadata: inout ImageMetadata,
         xmp: inout XMPData
     ) throws {
-        let extraKeywords = settings.normalizedRenderedKeywords
+        let extraKeywords = settings.effectiveRenderedKeywords
         if !extraKeywords.isEmpty {
             let baseXMPKeywords = xmp.subject.isEmpty ? metadata.iptc.keywords : xmp.subject
             let mergedXMPKeywords = MetadataWriter.appendingUnique(extraKeywords, to: baseXMPKeywords)

@@ -429,7 +429,7 @@ struct SyncEngine: Sendable {
         } else if job.direction == .rightToLeft, let naming {
             right = downloadNamingSession(source: rawRight, destination: rawLeft, job: job, configuration: naming)
             left = rawLeft
-        } else if job.supportsUploadNaming, let naming = job.uploadNaming, naming.isEnabled {
+        } else if job.supportsUploadNaming, let naming = job.uploadNaming, naming.hasFilenameChanges {
             if job.direction == .leftToRight {
                 left = UploadNamingSession(source: rawLeft, naming: naming, filter: job.filter)
                 right = rawRight
@@ -2060,6 +2060,7 @@ struct SyncEngine: Sendable {
             _, earlyFile in earlyFile
         }
         var preliminaryCandidates: [SyncFile] = []
+        var ownedRewrittenSidecars: Set<String> = []
         var unavailableFiles = earlySnapshot.unavailableFiles
         var deferredFiles = earlySnapshot.deferredFiles
         var changingFiles = earlySnapshot.changingFiles
@@ -2076,6 +2077,7 @@ struct SyncEngine: Sendable {
         for path in deferredFiles.keys where sourceFiles[path] == nil {
             unavailableFiles[path] = path
         }
+        let addsUploadSyncKeyword = job.supportsUploadNaming && job.uploadNaming?.addsSyncKeyword == true
         for file in sourceFiles.values {
             guard unavailableFiles[file.relativePath] == nil, !earlyChangingPaths.contains(file.relativePath) else { continue }
             guard job.filter.includes(path: file.filterPath, modifiedAt: file.modifiedAt) else { continue }
@@ -2097,7 +2099,8 @@ struct SyncEngine: Sendable {
                     to: file.relativePath,
                     settings: job.metadataAutoDraft,
                     matchedPhotographer: matchedPhotographer
-                )))
+                ))
+                || (addsUploadSyncKeyword && MetadataWriter.supportsKeywordAppending(for: file.relativePath)))
                 && !MetadataWriter.usesXMPSidecar(for: file.relativePath)
             let destinationFile = effectiveDestinationFiles[file.relativePath]
             let sourceSidecar = MetadataWriter.usesXMPSidecar(for: file.relativePath)
@@ -2107,8 +2110,12 @@ struct SyncEngine: Sendable {
                 file, automation: job.metadataAutomation, geocoding: job.metadataGeocoding,
                 faceRecognition: job.metadataFaceRecognition,
                 autoDraft: job.metadataAutoDraft,
-                knownPhotographers: knownPhotographers
+                knownPhotographers: knownPhotographers,
+                addsUploadSyncKeyword: addsUploadSyncKeyword
             )
+            if mayRewriteSidecar, let sourceSidecar {
+                ownedRewrittenSidecars.insert(sourceSidecar.relativePath)
+            }
             var destinationNeedsTransfer = needsTransfer(
                 file,
                 destinationFile,
@@ -2190,7 +2197,7 @@ struct SyncEngine: Sendable {
                 preliminaryCandidates.append(file)
             }
         }
-        let handledSourceSidecars = Set(preliminaryCandidates.compactMap { file -> String? in
+        let handledSourceSidecars = ownedRewrittenSidecars.union(preliminaryCandidates.compactMap { file -> String? in
             guard MetadataWriter.usesXMPSidecar(for: file.relativePath) else { return nil }
             let sidecarPath = MetadataWriter.sidecarRelativePath(for: file.relativePath)
             return sourceFiles[sidecarPath] == nil ? nil : sidecarPath
@@ -2308,6 +2315,7 @@ struct SyncEngine: Sendable {
                     metadataFaceRecognition: job.metadataFaceRecognition,
                     metadataAutoDraft: job.metadataAutoDraft,
                     matchedPhotographer: matchedPhotographer,
+                    addsUploadSyncKeyword: addsUploadSyncKeyword,
                     processingDate: processingDate,
                     processingTimeZone: try job.metadataOperationTimeZone,
                     sortProcessedFilesByPhotographer: job.sortsProcessedFilesByPhotographer,
@@ -2402,8 +2410,9 @@ struct SyncEngine: Sendable {
                     settings: job.metadataAutoDraft,
                     matchedPhotographer: matchedPhotographer
                 )
+            let uploadKeywordApplied = addsUploadSyncKeyword && MetadataWriter.supportsKeywordAppending(for: file.relativePath)
             if !(independentProcessing && deferredFailureDescription != nil),
-               independentProcessing || outcome.embeddedMetadataApplied || file.tracksRepeatedDownload || job.usesDownloadModificationTime {
+               independentProcessing || uploadKeywordApplied || outcome.embeddedMetadataApplied || file.tracksRepeatedDownload || job.usesDownloadModificationTime {
                 pendingSourceSignatures.append(file)
             }
             if !(independentProcessing && deferredFailureDescription != nil),
@@ -2807,6 +2816,7 @@ struct SyncEngine: Sendable {
         metadataFaceRecognition: MetadataFaceRecognitionSettings? = nil,
         metadataAutoDraft: MetadataAutoDraftSettings? = nil,
         matchedPhotographer: PhotographerProfile? = nil,
+        addsUploadSyncKeyword: Bool = false,
         processingDate: Date = Date(),
         processingTimeZone: TimeZone? = nil,
         sortProcessedFilesByPhotographer: Bool,
@@ -3056,6 +3066,43 @@ struct SyncEngine: Sendable {
             importedFile = file
             if let sourceSidecar {
                 sidecarImport = (temporarySidecarURL, sourceSidecar)
+            }
+            if addsUploadSyncKeyword && MetadataWriter.supportsKeywordAppending(for: file.relativePath) {
+                let workURL = try makeTemporaryURL(for: file)
+                let workSidecarURL = workURL.deletingPathExtension().appendingPathExtension("xmp")
+                metadataTemporaryURL = workURL
+                metadataTemporarySidecarURL = workSidecarURL
+                try FileManager.default.copyItem(at: temporaryURL, to: workURL)
+                if sourceSidecar != nil {
+                    try FileManager.default.copyItem(at: temporarySidecarURL, to: workSidecarURL)
+                }
+                if let writeResult = try? MetadataWriter.appendKeywords(
+                    [UploadNaming.standardSyncKeyword],
+                    to: workURL,
+                    relativePath: file.relativePath
+                ) {
+                    switch writeResult {
+                    case .embedded(let rewrittenSize, _):
+                        importedURL = workURL
+                        importedFile = SyncFile(
+                            relativePath: file.relativePath,
+                            size: rewrittenSize,
+                            modifiedAt: file.modifiedAt
+                        )
+                        embeddedMetadataApplied = true
+                    case .sidecar(let localURL, let sidecarSize, _):
+                        importedURL = workURL
+                        importedFile = file
+                        sidecarImport = (
+                            localURL,
+                            SyncFile(
+                                relativePath: MetadataWriter.sidecarRelativePath(for: file.relativePath),
+                                size: sidecarSize,
+                                modifiedAt: file.modifiedAt
+                            )
+                        )
+                    }
+                }
             }
             if let activeAutomation {
                 let matchedPhotographer = activeAutomation.matchingPhotographer(for: file.relativePath)
@@ -3521,8 +3568,10 @@ struct SyncEngine: Sendable {
         geocoding: MetadataGeocodingSettings? = nil,
         faceRecognition: MetadataFaceRecognitionSettings? = nil,
         autoDraft: MetadataAutoDraftSettings? = nil,
-        knownPhotographers: [PhotographerProfile] = []
+        knownPhotographers: [PhotographerProfile] = [],
+        addsUploadSyncKeyword: Bool = false
     ) -> Bool {
+        if addsUploadSyncKeyword && MetadataWriter.supportsKeywordAppending(for: file.relativePath) { return true }
         if MetadataProcessingServices.geocodingApplies(to: file.relativePath, settings: geocoding) { return true }
         if MetadataProcessingServices.faceRecognitionApplies(to: file.relativePath, settings: faceRecognition) { return true }
         let matched = matchedPhotographer(

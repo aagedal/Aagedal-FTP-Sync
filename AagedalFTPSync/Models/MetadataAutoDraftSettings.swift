@@ -107,6 +107,7 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
     static let maximumRenderedKeywordUTF8Bytes = 64
     static let maximumRenderedDescriptionSuffixUTF8Bytes = 2_000
     static let standardEditedSuffix = "_aftp_edited"
+    static let standardEditedKeyword = "aftp_edited"
     static let maximumRenderedFilenameSuffixUTF8Bytes = 128
 
     var mode: AutoDevelopDraftMode
@@ -118,6 +119,7 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
     var jpegQuality: Int
     var maxLongEdge: Int?
     var renderedKeywords: [String]
+    var addStandardEditedKeyword: Bool
     var renderedDescriptionSuffix: String
     var addStandardFilenameSuffix: Bool
     var customFilenameSuffix: String
@@ -132,6 +134,7 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
         jpegQuality: Int = MetadataAutoDraftSettings.defaultJPEGQuality,
         maxLongEdge: Int? = nil,
         renderedKeywords: [String] = [],
+        addStandardEditedKeyword: Bool = false,
         renderedDescriptionSuffix: String = "",
         addStandardFilenameSuffix: Bool = false,
         customFilenameSuffix: String = ""
@@ -145,6 +148,7 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
         self.jpegQuality = min(max(jpegQuality, Self.minimumJPEGQuality), Self.maximumJPEGQuality)
         self.maxLongEdge = maxLongEdge
         self.renderedKeywords = Self.normalizedKeywords(renderedKeywords)
+        self.addStandardEditedKeyword = addStandardEditedKeyword
         self.renderedDescriptionSuffix = renderedDescriptionSuffix
         self.addStandardFilenameSuffix = addStandardFilenameSuffix
         self.customFilenameSuffix = customFilenameSuffix
@@ -154,6 +158,13 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
     var rendersEditedCopies: Bool { outputMode.rendersEditedCopies }
     var usesAutoEditedSubfolder: Bool { rendersEditedCopies && renderedLocation == .autoEditedSubfolder }
     var normalizedRenderedKeywords: [String] { Self.normalizedKeywords(renderedKeywords) }
+    var effectiveRenderedKeywords: [String] {
+        var combined = renderedKeywords
+        if addStandardEditedKeyword {
+            combined.append(Self.standardEditedKeyword)
+        }
+        return Self.normalizedKeywords(combined)
+    }
     var normalizedRenderedDescriptionSuffix: String {
         renderedDescriptionSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -254,7 +265,7 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case mode, useFaceDetection, excludedPhotographerIDs
         case outputMode, renderedLocation, renderedFolder, jpegQuality, maxLongEdge
-        case renderedKeywords, renderedDescriptionSuffix
+        case renderedKeywords, addStandardEditedKeyword, renderedDescriptionSuffix
         case addStandardFilenameSuffix, customFilenameSuffix
     }
 
@@ -323,6 +334,11 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
             } else {
                 renderedKeywords = []
             }
+            if container.contains(.addStandardEditedKeyword) {
+                addStandardEditedKeyword = try container.decode(Bool.self, forKey: .addStandardEditedKeyword)
+            } else {
+                addStandardEditedKeyword = false
+            }
             if container.contains(.renderedDescriptionSuffix) {
                 let decodedSuffix = try container.decode(String.self, forKey: .renderedDescriptionSuffix)
                 renderedDescriptionSuffix = decodedSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -369,6 +385,9 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
             let keywords = normalizedRenderedKeywords
             if !keywords.isEmpty {
                 try container.encode(keywords, forKey: .renderedKeywords)
+            }
+            if addStandardEditedKeyword {
+                try container.encode(true, forKey: .addStandardEditedKeyword)
             }
             let suffix = normalizedRenderedDescriptionSuffix
             if !suffix.isEmpty {

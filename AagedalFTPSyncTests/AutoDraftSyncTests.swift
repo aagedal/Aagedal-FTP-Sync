@@ -1906,6 +1906,143 @@ final class AutoDraftSyncTests: XCTestCase {
         XCTAssertEqual(soloWarnings.first?.quickFix, .enableIgnoreAFTPEditedFiles)
     }
 
+    func testStandardAFTPEditedKeywordToggleOnRenderedJPEGs() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftEditedKeyword-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let settings = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            renderedKeywords: ["Sports", "AFTP_EDITED"],
+            addStandardEditedKeyword: true
+        )
+        XCTAssertEqual(settings.effectiveRenderedKeywords, ["Sports", "AFTP_EDITED"])
+
+        let withoutDuplicate = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            renderedKeywords: ["Sports"],
+            addStandardEditedKeyword: true
+        )
+        XCTAssertEqual(withoutDuplicate.effectiveRenderedKeywords, ["Sports", "aftp_edited"])
+        let decoded = try JSONDecoder().decode(MetadataAutoDraftSettings.self, from: JSONEncoder().encode(withoutDuplicate))
+        XCTAssertTrue(decoded.addStandardEditedKeyword)
+
+        let offSettings = MetadataAutoDraftSettings(outputMode: .renderedOnly, addStandardEditedKeyword: false)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(offSettings), as: UTF8.self).contains("addStandardEditedKeyword"))
+
+        let sourceURL = root.appendingPathComponent("TA_001.JPG")
+        try writeUnderexposedSceneJPEG(to: sourceURL, width: 120, height: 80)
+        let renderedURL = root.appendingPathComponent("TA_001_rendered.jpg")
+        let draft = ResolvedAutoDraftChanges(
+            settings: AutoDevelopCameraRawSettings(exposure2012: 0.7),
+            usesIncrementalWhiteBalance: true,
+            summary: "Auto draft"
+        )
+        _ = try await AutoDevelopImageRenderer.shared.renderJPEG(
+            AutoDraftRenderRequest(
+                sourceImageURL: sourceURL,
+                metadataSourceURL: sourceURL,
+                sidecarURL: nil,
+                relativePath: "TA_001.JPG",
+                draft: draft,
+                settings: withoutDuplicate,
+                destinationURL: renderedURL
+            )
+        )
+        let renderedMeta = try ImageMetadata.read(from: renderedURL)
+        XCTAssertEqual(renderedMeta.iptc.keywords, ["Sports", "aftp_edited"])
+        XCTAssertEqual(renderedMeta.xmp?.subject, ["Sports", "aftp_edited"])
+        XCTAssertTrue(try ImageMetadata.read(from: sourceURL).iptc.keywords.isEmpty)
+    }
+
+    func testUploadSyncKeywordAppendsAFTPSyncWithoutModifyingLocalsOrReuploading() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("UploadSyncKeyword-\(UUID().uuidString)")
+        let localDir = root.appendingPathComponent("local")
+        let remoteDir = root.appendingPathComponent("remote")
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Local JPEG (already has "Sports" + "aftp_edited")
+        let localJPEG = localDir.appendingPathComponent("TA_001_aftp_edited.jpg")
+        try writeSolidJPEG(to: localJPEG, r: 80, g: 80, b: 80)
+        var jpegMeta = try ImageMetadata.read(from: localJPEG)
+        jpegMeta.iptc = try MetadataWriter.utf8IPTCForWriting(jpegMeta.iptc)
+        try jpegMeta.iptc.setValues(["Sports", "aftp_edited"], for: .keywords)
+        var jpegXMP = jpegMeta.xmp ?? XMPData()
+        jpegXMP.subject = ["Sports", "aftp_edited"]
+        jpegMeta.xmp = jpegXMP
+        _ = try jpegMeta.write(to: localJPEG)
+
+        // 2. Local RAW + XMP sidecar
+        let localRAW = localDir.appendingPathComponent("TA_002.NEF")
+        let localSidecar = localDir.appendingPathComponent("TA_002.xmp")
+        try Data("stub-raw".utf8).write(to: localRAW)
+        var sidecarXMP = XMPData()
+        sidecarXMP.subject = ["News"]
+        try XMPSidecar.write(sidecarXMP, to: localSidecar)
+
+        // 3. Non-photo file (should upload untouched)
+        let localNote = localDir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: localNote)
+
+        let localBookmark = try FolderBookmark.create(for: localDir)
+        let remoteBookmark = try FolderBookmark.create(for: remoteDir)
+        let remoteBackingEndpoint = Endpoint(kind: .local, localPath: remoteBookmark.resolvedURL.path, bookmark: remoteBookmark.data)
+
+        var naming = UploadNaming()
+        naming.addsSyncKeyword = true
+        XCTAssertTrue(naming.isEnabled)
+        XCTAssertFalse(naming.hasFilenameChanges)
+        let decodedNaming = try JSONDecoder().decode(UploadNaming.self, from: JSONEncoder().encode(naming))
+        XCTAssertTrue(decodedNaming.addsSyncKeyword)
+
+        var job = SyncJob(
+            name: "Upload with aftp_sync keyword",
+            left: Endpoint(kind: .local, localPath: localBookmark.resolvedURL.path, bookmark: localBookmark.data),
+            right: Endpoint(kind: .ftps, host: "ftp.example.org", port: 990, username: "desk", remotePath: "/out"),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .all)
+        )
+        job.uploadNaming = naming
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json")),
+            sessionFactory: { endpoint, _, managedFolder in
+                if endpoint.kind.isRemote {
+                    return try LocalEndpointSession(endpoint: remoteBackingEndpoint, managedFolder: managedFolder)
+                }
+                return try LocalEndpointSession(endpoint: endpoint, managedFolder: managedFolder)
+            }
+        )
+
+        let first = try await engine.run(job: job, leftPassword: nil, rightPassword: nil)
+        XCTAssertEqual(first.transferred, 3)
+
+        // Uploaded JPEG has aftp_sync added to IPTC & XMP; local JPEG is untouched
+        let uploadedJPEG = remoteDir.appendingPathComponent("TA_001_aftp_edited.jpg")
+        let uploadedJPEGMeta = try ImageMetadata.read(from: uploadedJPEG)
+        XCTAssertEqual(uploadedJPEGMeta.iptc.keywords, ["Sports", "aftp_edited", "aftp_sync"])
+        XCTAssertEqual(uploadedJPEGMeta.xmp?.subject, ["Sports", "aftp_edited", "aftp_sync"])
+
+        let localJPEGAfter = try ImageMetadata.read(from: localJPEG)
+        XCTAssertEqual(localJPEGAfter.iptc.keywords, ["Sports", "aftp_edited"])
+        XCTAssertEqual(localJPEGAfter.xmp?.subject, ["Sports", "aftp_edited"])
+
+        // Uploaded RAW sidecar has aftp_sync added; local sidecar is untouched
+        let uploadedSidecar = remoteDir.appendingPathComponent("TA_002.xmp")
+        XCTAssertEqual(try XMPSidecar.read(from: uploadedSidecar).subject, ["News", "aftp_sync"])
+        XCTAssertEqual(try XMPSidecar.read(from: localSidecar).subject, ["News"])
+
+        // Non-photo file uploaded intact
+        XCTAssertEqual(try Data(contentsOf: remoteDir.appendingPathComponent("notes.txt")), Data("hello".utf8))
+
+        // Re-running sync must NOT re-upload despite larger remote file sizes
+        let second = try await engine.run(job: job, leftPassword: nil, rightPassword: nil)
+        XCTAssertEqual(second.transferred, 0)
+    }
+
     // MARK: - Helpers
 
     private func writeSolidJPEG(to url: URL, r: UInt8, g: UInt8, b: UInt8) throws {

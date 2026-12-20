@@ -276,18 +276,27 @@ struct AFTPEditedSiblingIndex: Sendable {
 
 struct UploadNaming: Codable, Hashable, Sendable {
     static let standardSuffix = "_aftpsync"
+    static let standardSyncKeyword = "aftp_sync"
 
     var prefix = ""
     var suffix = ""
-    // Missing in older jobs: keep the shared marker off.
+    // Missing in older jobs: keep the shared markers off.
     var addStandardSuffix: Bool? = nil
+    var addSyncKeyword: Bool? = nil
 
     var addsStandardSuffix: Bool {
         get { addStandardSuffix ?? false }
         set { addStandardSuffix = newValue }
     }
 
-    var isEnabled: Bool { !prefix.isEmpty || !suffix.isEmpty || addsStandardSuffix }
+    var addsSyncKeyword: Bool {
+        get { addSyncKeyword ?? false }
+        set { addSyncKeyword = newValue ? true : nil }
+    }
+
+    var hasFilenameChanges: Bool { !prefix.isEmpty || !suffix.isEmpty || addsStandardSuffix }
+
+    var isEnabled: Bool { hasFilenameChanges || addsSyncKeyword }
 
     var validationMessage: String? {
         let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:"))
@@ -1007,7 +1016,7 @@ struct SyncJob: Codable, Identifiable, Hashable, Sendable {
         if intervalSeconds < 5 { return "The interval must be at least 5 seconds." }
         if let uploadNaming, uploadNaming.isEnabled {
             guard supportsUploadNaming else {
-                return "Upload filename changes require a one-way job from a local folder to a server. Clear the upload prefix and suffix and turn off the _aftpsync suffix before changing direction."
+                return "Upload filename and keyword options require a one-way job from a local folder to a server. Clear the upload prefix and suffix and turn off the _aftpsync suffix and aftp_sync keyword before changing direction."
             }
             if let message = uploadNaming.validationMessage { return message }
         }
