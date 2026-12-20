@@ -303,7 +303,8 @@ struct SyncEngine: Sendable {
         job: SyncJob,
         leftPassword: String?,
         rightPassword: String?,
-        knownPhotographers: [PhotographerProfile] = []
+        knownPhotographers: [PhotographerProfile] = [],
+        allJobs: [SyncJob] = []
     ) async throws -> SyncResult {
         let runID = UUID()
         eventLogger.record(SyncLogEvent(
@@ -319,6 +320,7 @@ struct SyncEngine: Sendable {
                 leftPassword: leftPassword,
                 rightPassword: rightPassword,
                 knownPhotographers: knownPhotographers,
+                allJobs: allJobs,
                 runID: runID
             )
             eventLogger.record(SyncLogEvent(
@@ -396,6 +398,7 @@ struct SyncEngine: Sendable {
         leftPassword: String?,
         rightPassword: String?,
         knownPhotographers: [PhotographerProfile] = [],
+        allJobs: [SyncJob] = [],
         runID: UUID
     ) async throws -> SyncResult {
         var jobSnapshot = job
@@ -649,7 +652,7 @@ struct SyncEngine: Sendable {
             case .bidirectional:
                 break
             }
-            let transferResult: (transferred: Int, processed: Int, metadataReport: MetadataRunReport, pendingSourceFiles: [String])
+            let transferResult: (transferred: Int, processed: Int, renderedAutoEdited: Int, updatedAutoEditedFiles: [String: SyncFile], metadataReport: MetadataRunReport, pendingSourceFiles: [String])
             let conflicts: [String]
             let earlySnapshot = await earlyTransferState.snapshot()
             switch job.direction {
@@ -696,13 +699,14 @@ struct SyncEngine: Sendable {
                     job: job,
                     runID: runID
                 )
-                transferResult = (result.transferred, 0, .empty, result.pendingSourceFiles)
+                transferResult = (result.transferred, 0, 0, autoEditedFiles, .empty, result.pendingSourceFiles)
                 conflicts = result.conflicts
             }
             let completedTransfers = SyncResult(
                 transferred: transferResult.transferred,
                 deleted: 0,
                 processed: transferResult.processed,
+                renderedAutoEdited: transferResult.renderedAutoEdited,
                 conflicts: conflicts,
                 metadataReport: transferResult.metadataReport,
                 pendingSourceFiles: transferResult.pendingSourceFiles
@@ -711,10 +715,13 @@ struct SyncEngine: Sendable {
             do {
                 deleted = try await cleanupTargetIfNeeded(
                     job: job,
+                    allJobs: allJobs,
                     left: left,
                     leftFiles: leftFiles,
                     right: right,
-                    rightFiles: rightFiles
+                    rightFiles: rightFiles,
+                    autoEditedDestination: autoEditedDestination,
+                    autoEditedFiles: transferResult.updatedAutoEditedFiles
                 )
             } catch let failure as SyncRunFailure {
                 throw SyncRunFailure(
@@ -1245,7 +1252,8 @@ struct SyncEngine: Sendable {
             let renderedRelativePath = processing.autoDraftRenderPlan != nil
                 ? AutoDevelopImageRenderer.renderedRelativePath(
                     for: file.relativePath,
-                    allCandidatePaths: allCandidatePaths
+                    allCandidatePaths: allCandidatePaths,
+                    settings: job.metadataAutoDraft
                 )
                 : nil
             let renderedOutputPresent = renderedRelativePath.map { autoEditedFiles[$0] != nil } ?? true
@@ -1725,10 +1733,13 @@ struct SyncEngine: Sendable {
 
     private func cleanupTargetIfNeeded(
         job: SyncJob,
+        allJobs: [SyncJob] = [],
         left: any EndpointSession,
         leftFiles: [String: SyncFile],
         right: any EndpointSession,
-        rightFiles: [String: SyncFile]
+        rightFiles: [String: SyncFile],
+        autoEditedDestination: (any EndpointSession)? = nil,
+        autoEditedFiles: [String: SyncFile] = [:]
     ) async throws -> Int {
         guard let cleanup = job.targetCleanup else { return 0 }
         let cleanupFilter = job.fileFilterForProgrammedHistory()
@@ -1745,7 +1756,7 @@ struct SyncEngine: Sendable {
             throw AppError.invalidConfiguration("Automatic cleanup cannot run for a two-way job.")
         }
 
-        let cutoff = Date().addingTimeInterval(-Double(cleanup.olderThanHours) * 3_600)
+        let cutoff = now().addingTimeInterval(-Double(cleanup.olderThanHours) * 3_600)
         let groups = cleanupOutputGroups(
             targetFiles: targetFiles,
             filter: cleanupFilter,
@@ -1767,6 +1778,38 @@ struct SyncEngine: Sendable {
                     error,
                     partialResult: SyncResult(transferred: 0, deleted: deleted)
                 )
+            }
+        }
+
+        if let autoEditedDestination,
+           let autoEditedHours = job.effectiveAutoEditedCleanupHours(considering: allJobs) {
+            let autoEditedCutoff = now().addingTimeInterval(-Double(autoEditedHours) * 3_600)
+            let autoEditedFilter = FileFilter(
+                preset: .jpeg,
+                includeHiddenFiles: false
+            )
+            let expiredRendered = autoEditedFiles.values
+                .filter {
+                    autoEditedFilter.includesFileType(path: $0.relativePath)
+                        && $0.modifiedAt < autoEditedCutoff
+                }
+                .sorted { $0.modifiedAt < $1.modifiedAt }
+            for file in expiredRendered {
+                try Task.checkCancellation()
+                do {
+                    deleted += try await autoEditedDestination.deleteFilesTransactionally(
+                        [file],
+                        ifOlderThan: autoEditedCutoff,
+                        matching: autoEditedFilter
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw SyncRunFailure(
+                        error,
+                        partialResult: SyncResult(transferred: 0, deleted: deleted)
+                    )
+                }
             }
         }
         return deleted
@@ -1860,8 +1903,12 @@ struct SyncEngine: Sendable {
                 || (job.metadataAutomation?.isEnabled == true
                     && job.metadataAutomation?.timestampPolicy == .sourceModification)
             : false
+        let editedSiblingIndex = job.filter.skipsOriginalsWithAFTPEditedSibling
+            ? AFTPEditedSiblingIndex(sourcePaths: directoryFiles.values.map(\.filterPath))
+            : nil
         let eligible = directoryFiles.values.filter { file in
             job.filter.includes(path: file.filterPath, modifiedAt: file.modifiedAt)
+                && !(editedSiblingIndex?.hasEditedSibling(for: file.filterPath) ?? false)
                 && (!requiresAuthoritativeTimestamp || authoritativePaths.contains(file.relativePath))
         }
         let handledSourceSidecars = Set(eligible.compactMap { file -> String? in
@@ -1998,8 +2045,11 @@ struct SyncEngine: Sendable {
         knownPhotographers: [PhotographerProfile] = [],
         runID: UUID,
         earlySnapshot: EarlyTransferSnapshot = .empty
-    ) async throws -> (transferred: Int, processed: Int, metadataReport: MetadataRunReport, pendingSourceFiles: [String]) {
+    ) async throws -> (transferred: Int, processed: Int, renderedAutoEdited: Int, updatedAutoEditedFiles: [String: SyncFile], metadataReport: MetadataRunReport, pendingSourceFiles: [String]) {
         let memoIndex = Self.usesVoiceMemos(job.metadataAutomation) ? VoiceMemoCompanion.index(sourceFiles) : [:]
+        let editedSiblingIndex = job.filter.skipsOriginalsWithAFTPEditedSibling
+            ? AFTPEditedSiblingIndex(sourcePaths: sourceFiles.values.map(\.filterPath))
+            : nil
         let memoReceipts = memoIndex.isEmpty ? [] : VoiceMemoCompanion.receipts(in: sourceFiles)
         let savedSignatures = try await sourceSignatureRepository.signatures(
             jobID: job.id,
@@ -2029,6 +2079,9 @@ struct SyncEngine: Sendable {
         for file in sourceFiles.values {
             guard unavailableFiles[file.relativePath] == nil, !earlyChangingPaths.contains(file.relativePath) else { continue }
             guard job.filter.includes(path: file.filterPath, modifiedAt: file.modifiedAt) else { continue }
+            if let editedSiblingIndex, editedSiblingIndex.hasEditedSibling(for: file.filterPath) {
+                continue
+            }
             if let earlySignature = earlySnapshot.signatures[file.relativePath],
                earlySignature.matches(file, timestampTolerance: tolerance) {
                 continue
@@ -2170,6 +2223,7 @@ struct SyncEngine: Sendable {
         })
         var transferred = earlySnapshot.result.transferred
         var processed = earlySnapshot.result.processed
+        var renderedAutoEdited = earlySnapshot.result.renderedAutoEdited
         var occupiedProcessedPaths = Set(processedFiles.keys)
         var currentAutoEditedFiles = autoEditedFiles
         let allBatchPhotoPaths = Array(
@@ -2232,7 +2286,8 @@ struct SyncEngine: Sendable {
                 let renderedRelativePath = autoEditedDestination != nil
                     ? AutoDevelopImageRenderer.renderedRelativePath(
                         for: file.relativePath,
-                        allCandidatePaths: allBatchPhotoPaths
+                        allCandidatePaths: allBatchPhotoPaths,
+                        settings: job.metadataAutoDraft
                     )
                     : nil
                 outcome = try await transfer(
@@ -2332,6 +2387,7 @@ struct SyncEngine: Sendable {
             occupiedProcessedPaths.formUnion(outcome.publishedProcessedPaths)
             if let rendered = outcome.publishedAutoEditedFile {
                 currentAutoEditedFiles[rendered.relativePath] = rendered
+                renderedAutoEdited += 1
             }
             if earlySnapshot.signatures[file.relativePath] == nil {
                 transferred += 1
@@ -2428,13 +2484,14 @@ struct SyncEngine: Sendable {
                     transferred: transferred,
                     deleted: 0,
                     processed: processed,
+                    renderedAutoEdited: renderedAutoEdited,
                     metadataReport: metadataReport,
                     pendingSourceFiles: Array(Set(changingFiles.values)).sorted()
                 ),
                 completedWithSourceFailures: true
             )
         }
-        return (transferred, processed, metadataReport, Array(Set(changingFiles.values)).sorted())
+        return (transferred, processed, renderedAutoEdited, currentAutoEditedFiles, metadataReport, Array(Set(changingFiles.values)).sorted())
     }
 
     private func recordPublishedLocalDownloads(
@@ -3256,6 +3313,15 @@ struct SyncEngine: Sendable {
         existingFiles: [String: SyncFile],
         preserveDate: Bool
     ) async throws -> SyncFile {
+        let renderedFilename = (renderedRelativePath as NSString).lastPathComponent
+        guard PathSafety.isSafeRelativePath(renderedRelativePath),
+              PathSafety.isSafeServerName(renderedFilename),
+              renderedFilename.utf8.count <= 255,
+              !PathSafety.isInternalStagingPath(renderedRelativePath) else {
+            throw AppError.transferFailed(
+                "The Auto Edited filename is reserved, unsafe, or longer than 255 bytes: \(renderedFilename)"
+            )
+        }
         let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("AagedalFTPSync", isDirectory: true)
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
@@ -3274,15 +3340,16 @@ struct SyncEngine: Sendable {
             destinationURL: temporaryRenderedURL
         )
         let renderedSize = try await metadataServices.renderAutoDraft(request)
+        let renderedAt = now()
         let renderedFile = SyncFile(
             relativePath: renderedRelativePath,
             size: renderedSize,
-            modifiedAt: modifiedAt
+            modifiedAt: renderedAt
         )
         try await destination.importFilesTransactionally(
             [EndpointFileImport(localURL: temporaryRenderedURL, file: renderedFile)],
             replacing: existingFiles,
-            preserveDate: preserveDate,
+            preserveDate: true,
             verifySize: true
         )
         return renderedFile

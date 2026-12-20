@@ -275,6 +275,61 @@ final class SyncSchedulerTests: XCTestCase {
         XCTAssertFalse(scheduler.isBusy(job.id))
     }
 
+    func testTriggerRunRunsDisabledJobImmediatelyAndCoalescesFollowUpWhileBusy() async {
+        let scheduler = SyncScheduler()
+        let delegate = SyncSchedulerDelegateSpy()
+        delegate.blocksAttempts = true
+        scheduler.delegate = delegate
+        var job = SyncJob(name: "Chained upload")
+        job.isEnabled = false
+
+        scheduler.triggerRun(job)
+        let firstStarted = await eventually { delegate.performCallCount == 1 }
+        XCTAssertTrue(firstStarted)
+        XCTAssertTrue(scheduler.isBusy(job.id))
+
+        // Trigger multiple times while busy — should coalesce into a single follow-up pass.
+        scheduler.triggerRun(job)
+        scheduler.triggerRun(job)
+
+        delegate.resumeBlockedAttempt(returning: .succeeded)
+        let secondStarted = await eventually { delegate.performCallCount == 2 }
+        XCTAssertTrue(secondStarted)
+
+        delegate.resumeBlockedAttempt(returning: .succeeded)
+        let finished = await eventually { delegate.finishedManualJobIDs == [job.id] }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(delegate.performCallCount, 2)
+        XCTAssertFalse(scheduler.isBusy(job.id))
+    }
+
+    func testTriggerRunCoalescesFollowUpOnScheduledJobWithoutWaitingForInterval() async {
+        let scheduler = SyncScheduler()
+        let delegate = SyncSchedulerDelegateSpy()
+        delegate.blocksAttempts = true
+        scheduler.delegate = delegate
+        var job = SyncJob(name: "Scheduled chained upload")
+        job.isEnabled = true
+        job.intervalSeconds = 300
+        delegate.jobs[job.id] = job
+
+        scheduler.restart(with: [job])
+        let firstStarted = await eventually { delegate.performCallCount == 1 }
+        XCTAssertTrue(firstStarted)
+
+        // Trigger while active run is in progress -> should run a second pass immediately instead of sleeping 300s.
+        scheduler.triggerRun(job)
+        delegate.resumeBlockedAttempt(returning: .succeeded)
+
+        let secondStarted = await eventually { delegate.performCallCount == 2 }
+        XCTAssertTrue(secondStarted)
+
+        scheduler.cancelAll()
+        delegate.resumeBlockedAttempt(returning: .cancelled)
+        let stopped = await eventually { !scheduler.isBusy(job.id) }
+        XCTAssertTrue(stopped)
+    }
+
     private func eventually(
         attempts: Int = 100,
         _ condition: @MainActor () -> Bool

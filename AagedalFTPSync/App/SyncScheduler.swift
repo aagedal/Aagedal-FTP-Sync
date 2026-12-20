@@ -154,6 +154,7 @@ final class SyncScheduler {
     private var manualSyncTasks: [UUID: Task<Void, Never>] = [:]
     private var scheduledSyncTasks: [UUID: Task<SyncAttempt, Never>] = [:]
     private var pendingScheduledSyncJobs: Set<UUID> = []
+    private var pendingFollowUpRuns: Set<UUID> = []
     private var runningJobs: Set<UUID> = []
     private var runningFinishedWaiters: [UUID: [(id: UUID, continuation: CheckedContinuation<Void, Never>)]] = [:]
     private var manualRequestIDs: [UUID: UUID] = [:]
@@ -165,6 +166,7 @@ final class SyncScheduler {
         scheduleTasks.removeAll()
         scheduledSyncTasks.removeAll()
         pendingScheduledSyncJobs.removeAll()
+        pendingFollowUpRuns.removeAll()
         scheduleRequestIDs.removeAll()
         for job in jobs where job.isEnabled {
             schedule(job.id)
@@ -181,8 +183,11 @@ final class SyncScheduler {
         scheduleRequestIDs[jobID] = nil
         if job?.isEnabled == true {
             schedule(jobID)
-        } else if !runningJobs.contains(jobID) {
-            delegate?.syncSchedulerDidStop(jobID)
+        } else {
+            pendingFollowUpRuns.remove(jobID)
+            if !runningJobs.contains(jobID) {
+                delegate?.syncSchedulerDidStop(jobID)
+            }
         }
         delegate?.syncSchedulerDidChangeBusyState(jobID)
     }
@@ -197,9 +202,22 @@ final class SyncScheduler {
             let requestID = UUID()
             manualRequestIDs[job.id] = requestID
             manualSyncTasks[job.id] = Task { @MainActor [weak self] in
-                guard let self, !Task.isCancelled,
-                      manualRequestIDs[job.id] == requestID else { return }
-                _ = await delegate?.syncSchedulerPerformSync(job.id)
+                guard let self else { return }
+                while !Task.isCancelled, manualRequestIDs[job.id] == requestID {
+                    let attempt = await delegate?.syncSchedulerPerformSync(job.id) ?? .cancelled
+                    guard manualRequestIDs[job.id] == requestID else { return }
+                    let shouldFollowUp: Bool
+                    switch attempt {
+                    case .cancelled, .recoveryRequired:
+                        pendingFollowUpRuns.remove(job.id)
+                        shouldFollowUp = false
+                    case .succeeded, .failed, .sourceFilesFailed, .skipped:
+                        shouldFollowUp = pendingFollowUpRuns.remove(job.id) != nil
+                    }
+                    if !shouldFollowUp {
+                        break
+                    }
+                }
                 guard manualRequestIDs[job.id] == requestID else { return }
                 manualSyncTasks[job.id] = nil
                 manualRequestIDs[job.id] = nil
@@ -210,6 +228,16 @@ final class SyncScheduler {
         }
     }
 
+    /// Triggers an immediate event-driven sync for `job`. If `job` is already running,
+    /// coalesces a single follow-up pass to run immediately after the active run completes.
+    func triggerRun(_ job: SyncJob) {
+        if isBusy(job.id) {
+            pendingFollowUpRuns.insert(job.id)
+            return
+        }
+        runNow(job)
+    }
+
     func cancel(_ jobID: UUID) {
         scheduleTasks[jobID]?.cancel()
         scheduleTasks[jobID] = nil
@@ -218,6 +246,7 @@ final class SyncScheduler {
         scheduledSyncTasks[jobID]?.cancel()
         scheduledSyncTasks[jobID] = nil
         pendingScheduledSyncJobs.remove(jobID)
+        pendingFollowUpRuns.remove(jobID)
         manualRequestIDs[jobID] = nil
         scheduleRequestIDs[jobID] = nil
         delegate?.syncSchedulerDidChangeBusyState(jobID)
@@ -231,6 +260,7 @@ final class SyncScheduler {
         manualSyncTasks.removeAll()
         scheduledSyncTasks.removeAll()
         pendingScheduledSyncJobs.removeAll()
+        pendingFollowUpRuns.removeAll()
         manualRequestIDs.removeAll()
         scheduleRequestIDs.removeAll()
         delegate?.syncSchedulerDidChangeBusyState(nil)
@@ -345,14 +375,20 @@ final class SyncScheduler {
                 case .skipped:
                     delay = job.intervalSeconds
                 case .cancelled:
+                    pendingFollowUpRuns.remove(jobID)
                     return
                 case .recoveryRequired:
                     // Keep the failure visible and release busy ownership. A user
                     // may explicitly retry after reconciliation; never poll retained files.
+                    pendingFollowUpRuns.remove(jobID)
                     scheduleTasks[jobID] = nil
                     scheduleRequestIDs[jobID] = nil
                     delegate.syncSchedulerDidPauseForRecovery(jobID)
                     return
+                }
+
+                if pendingFollowUpRuns.remove(jobID) != nil {
+                    continue
                 }
 
                 delegate.syncScheduler(

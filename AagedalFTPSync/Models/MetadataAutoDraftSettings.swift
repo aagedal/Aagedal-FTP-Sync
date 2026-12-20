@@ -7,6 +7,11 @@ enum MetadataAutoDraftSettingsError: LocalizedError, Equatable {
     case requiresRenderedFolder
     case renderedFolderMustBeLocal
     case renderedFolderOverlapsOtherFolders
+    case tooManyRenderedKeywords
+    case renderedKeywordTooLong
+    case renderedDescriptionSuffixTooLong
+    case invalidRenderedMetadataText
+    case invalidRenderedFilenameSuffix
 
     var errorDescription: String? {
         switch self {
@@ -22,6 +27,16 @@ enum MetadataAutoDraftSettingsError: LocalizedError, Equatable {
             "The Auto Edited folder must be a local folder."
         case .renderedFolderOverlapsOtherFolders:
             "The Auto Edited folder must be separate from the source, destination, and processed folders."
+        case .tooManyRenderedKeywords:
+            "Auto Edited output supports at most \(MetadataAutoDraftSettings.maximumRenderedKeywordCount) custom keywords."
+        case .renderedKeywordTooLong:
+            "Each Auto Edited keyword must be \(MetadataAutoDraftSettings.maximumRenderedKeywordUTF8Bytes) UTF-8 bytes or fewer."
+        case .renderedDescriptionSuffixTooLong:
+            "The Auto Edited description text must be \(MetadataAutoDraftSettings.maximumRenderedDescriptionSuffixUTF8Bytes) UTF-8 bytes or fewer."
+        case .invalidRenderedMetadataText:
+            "Auto Edited keywords and description text cannot contain unsupported control characters."
+        case .invalidRenderedFilenameSuffix:
+            "The Auto Edited filename suffix cannot start or end with spaces, exceed \(MetadataAutoDraftSettings.maximumRenderedFilenameSuffixUTF8Bytes) UTF-8 bytes, or contain slashes, colons, or control characters."
         }
     }
 }
@@ -88,6 +103,11 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
     static let minimumMaxLongEdge = 320
     static let maximumMaxLongEdge = 20_000
     static let maxLongEdgePresets: [Int?] = [nil, 4096, 3000, 2048, 1600, 1200]
+    static let maximumRenderedKeywordCount = 64
+    static let maximumRenderedKeywordUTF8Bytes = 64
+    static let maximumRenderedDescriptionSuffixUTF8Bytes = 2_000
+    static let standardEditedSuffix = "_aftp_edited"
+    static let maximumRenderedFilenameSuffixUTF8Bytes = 128
 
     var mode: AutoDevelopDraftMode
     var useFaceDetection: Bool
@@ -97,6 +117,10 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
     var renderedFolder: Endpoint?
     var jpegQuality: Int
     var maxLongEdge: Int?
+    var renderedKeywords: [String]
+    var renderedDescriptionSuffix: String
+    var addStandardFilenameSuffix: Bool
+    var customFilenameSuffix: String
 
     init(
         mode: AutoDevelopDraftMode = .fast,
@@ -106,7 +130,11 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
         renderedLocation: AutoDraftRenderedLocation = .autoEditedSubfolder,
         renderedFolder: Endpoint? = nil,
         jpegQuality: Int = MetadataAutoDraftSettings.defaultJPEGQuality,
-        maxLongEdge: Int? = nil
+        maxLongEdge: Int? = nil,
+        renderedKeywords: [String] = [],
+        renderedDescriptionSuffix: String = "",
+        addStandardFilenameSuffix: Bool = false,
+        customFilenameSuffix: String = ""
     ) {
         self.mode = mode
         self.useFaceDetection = useFaceDetection
@@ -116,11 +144,19 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
         self.renderedFolder = renderedFolder
         self.jpegQuality = min(max(jpegQuality, Self.minimumJPEGQuality), Self.maximumJPEGQuality)
         self.maxLongEdge = maxLongEdge
+        self.renderedKeywords = Self.normalizedKeywords(renderedKeywords)
+        self.renderedDescriptionSuffix = renderedDescriptionSuffix
+        self.addStandardFilenameSuffix = addStandardFilenameSuffix
+        self.customFilenameSuffix = customFilenameSuffix
     }
 
     var writesXMP: Bool { outputMode.writesXMP }
     var rendersEditedCopies: Bool { outputMode.rendersEditedCopies }
     var usesAutoEditedSubfolder: Bool { rendersEditedCopies && renderedLocation == .autoEditedSubfolder }
+    var normalizedRenderedKeywords: [String] { Self.normalizedKeywords(renderedKeywords) }
+    var normalizedRenderedDescriptionSuffix: String {
+        renderedDescriptionSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     func validate() throws {
         guard (Self.minimumJPEGQuality...Self.maximumJPEGQuality).contains(jpegQuality) else {
@@ -131,6 +167,33 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
         }
         if let renderedFolder, renderedFolder.kind != .local {
             throw MetadataAutoDraftSettingsError.renderedFolderMustBeLocal
+        }
+        let keywords = normalizedRenderedKeywords
+        guard keywords.count <= Self.maximumRenderedKeywordCount else {
+            throw MetadataAutoDraftSettingsError.tooManyRenderedKeywords
+        }
+        for keyword in keywords {
+            guard keyword.utf8.count <= Self.maximumRenderedKeywordUTF8Bytes else {
+                throw MetadataAutoDraftSettingsError.renderedKeywordTooLong
+            }
+            guard Self.isValidXMLText(keyword) else {
+                throw MetadataAutoDraftSettingsError.invalidRenderedMetadataText
+            }
+        }
+        let suffix = normalizedRenderedDescriptionSuffix
+        guard suffix.utf8.count <= Self.maximumRenderedDescriptionSuffixUTF8Bytes else {
+            throw MetadataAutoDraftSettingsError.renderedDescriptionSuffixTooLong
+        }
+        guard Self.isValidXMLText(suffix) else {
+            throw MetadataAutoDraftSettingsError.invalidRenderedMetadataText
+        }
+        if !customFilenameSuffix.isEmpty {
+            let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:"))
+            guard customFilenameSuffix == customFilenameSuffix.trimmingCharacters(in: .whitespacesAndNewlines),
+                  customFilenameSuffix.utf8.count <= Self.maximumRenderedFilenameSuffixUTF8Bytes,
+                  !customFilenameSuffix.unicodeScalars.contains(where: { forbidden.contains($0) }) else {
+                throw MetadataAutoDraftSettingsError.invalidRenderedFilenameSuffix
+            }
         }
     }
 
@@ -169,9 +232,30 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
         Array(Set(ids)).sorted { $0.uuidString < $1.uuidString }
     }
 
+    static func normalizedKeywords(_ keywords: [String]) -> [String] {
+        var seen = Set<String>()
+        return keywords.compactMap { keyword in
+            let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let key = ResolvedFaceNameChanges.normalizationKey(trimmed)
+            guard seen.insert(key).inserted else { return nil }
+            return trimmed
+        }
+    }
+
+    static func isValidXMLText(_ value: String) -> Bool {
+        value.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return v == 9 || v == 10 || v == 13 || (0x20...0xD7FF).contains(v)
+                || (0xE000...0xFFFD).contains(v) || (0x10000...0x10FFFF).contains(v)
+        }
+    }
+
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case mode, useFaceDetection, excludedPhotographerIDs
         case outputMode, renderedLocation, renderedFolder, jpegQuality, maxLongEdge
+        case renderedKeywords, renderedDescriptionSuffix
+        case addStandardFilenameSuffix, customFilenameSuffix
     }
 
     private struct Key: CodingKey {
@@ -230,6 +314,31 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
             } else {
                 maxLongEdge = nil
             }
+            if container.contains(.renderedKeywords) {
+                let decodedKeywords = try container.decode([String].self, forKey: .renderedKeywords)
+                guard decodedKeywords.count <= Self.maximumRenderedKeywordCount else {
+                    throw MetadataAutoDraftSettingsError.tooManyRenderedKeywords
+                }
+                renderedKeywords = Self.normalizedKeywords(decodedKeywords)
+            } else {
+                renderedKeywords = []
+            }
+            if container.contains(.renderedDescriptionSuffix) {
+                let decodedSuffix = try container.decode(String.self, forKey: .renderedDescriptionSuffix)
+                renderedDescriptionSuffix = decodedSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                renderedDescriptionSuffix = ""
+            }
+            if container.contains(.addStandardFilenameSuffix) {
+                addStandardFilenameSuffix = try container.decode(Bool.self, forKey: .addStandardFilenameSuffix)
+            } else {
+                addStandardFilenameSuffix = false
+            }
+            if container.contains(.customFilenameSuffix) {
+                customFilenameSuffix = try container.decode(String.self, forKey: .customFilenameSuffix)
+            } else {
+                customFilenameSuffix = ""
+            }
             try validate()
         } catch {
             throw MetadataAutoDraftSettingsError.invalidSettings
@@ -256,6 +365,20 @@ struct MetadataAutoDraftSettings: Codable, Hashable, Sendable {
             }
             if let maxLongEdge {
                 try container.encode(maxLongEdge, forKey: .maxLongEdge)
+            }
+            let keywords = normalizedRenderedKeywords
+            if !keywords.isEmpty {
+                try container.encode(keywords, forKey: .renderedKeywords)
+            }
+            let suffix = normalizedRenderedDescriptionSuffix
+            if !suffix.isEmpty {
+                try container.encode(suffix, forKey: .renderedDescriptionSuffix)
+            }
+            if addStandardFilenameSuffix {
+                try container.encode(true, forKey: .addStandardFilenameSuffix)
+            }
+            if !customFilenameSuffix.isEmpty {
+                try container.encode(customFilenameSuffix, forKey: .customFilenameSuffix)
             }
         }
     }

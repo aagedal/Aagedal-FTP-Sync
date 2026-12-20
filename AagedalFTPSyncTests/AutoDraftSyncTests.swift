@@ -1298,6 +1298,614 @@ final class AutoDraftSyncTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: subfolderRenderedURL.path))
     }
 
+    func testRenderedMetadataSettingsPersistenceValidationAndTransfer() throws {
+        // 1. Normalization & deduplication
+        let settings = MetadataAutoDraftSettings(
+            mode: .fast,
+            outputMode: .xmpAndRendered,
+            renderedKeywords: [" Auto Edited ", "Fast Desk", "auto edited", "", "   ", "Østlandet"],
+            renderedDescriptionSuffix: "  (Auto edited)  "
+        )
+        XCTAssertEqual(settings.renderedKeywords, ["Auto Edited", "Fast Desk", "Østlandet"])
+        XCTAssertEqual(settings.normalizedRenderedKeywords, ["Auto Edited", "Fast Desk", "Østlandet"])
+        XCTAssertEqual(settings.normalizedRenderedDescriptionSuffix, "(Auto edited)")
+
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(MetadataAutoDraftSettings.self, from: encoded)
+        XCTAssertEqual(decoded.renderedKeywords, ["Auto Edited", "Fast Desk", "Østlandet"])
+        XCTAssertEqual(decoded.renderedDescriptionSuffix, "(Auto edited)")
+
+        // 2. Empty values are omitted from JSON and xmpOnly omits render metadata keys
+        let emptyRendered = MetadataAutoDraftSettings(outputMode: .renderedOnly)
+        let emptyJSON = String(decoding: try JSONEncoder().encode(emptyRendered), as: UTF8.self)
+        XCTAssertFalse(emptyJSON.contains("renderedKeywords"))
+        XCTAssertFalse(emptyJSON.contains("renderedDescriptionSuffix"))
+
+        let xmpOnly = MetadataAutoDraftSettings(
+            outputMode: .xmpOnly,
+            renderedKeywords: ["Auto Edited"],
+            renderedDescriptionSuffix: "(Auto edited)"
+        )
+        let xmpOnlyJSON = String(decoding: try JSONEncoder().encode(xmpOnly), as: UTF8.self)
+        XCTAssertFalse(xmpOnlyJSON.contains("renderedKeywords"))
+        XCTAssertFalse(xmpOnlyJSON.contains("renderedDescriptionSuffix"))
+
+        // 3. Validation enforces IPTC keyword/description length, count, and XML safety
+        var tooLongKeyword = settings
+        tooLongKeyword.renderedKeywords = [String(repeating: "a", count: 65)]
+        XCTAssertThrowsError(try tooLongKeyword.validate()) { error in
+            XCTAssertEqual(error as? MetadataAutoDraftSettingsError, .renderedKeywordTooLong)
+        }
+
+        var tooManyKeywords = settings
+        tooManyKeywords.renderedKeywords = (0..<65).map { "kw-\($0)" }
+        XCTAssertThrowsError(try tooManyKeywords.validate()) { error in
+            XCTAssertEqual(error as? MetadataAutoDraftSettingsError, .tooManyRenderedKeywords)
+        }
+
+        var tooLongSuffix = settings
+        tooLongSuffix.renderedDescriptionSuffix = String(repeating: "x", count: 2_001)
+        XCTAssertThrowsError(try tooLongSuffix.validate()) { error in
+            XCTAssertEqual(error as? MetadataAutoDraftSettingsError, .renderedDescriptionSuffixTooLong)
+        }
+
+        var invalidControl = settings
+        invalidControl.renderedDescriptionSuffix = "bad\u{0000}text"
+        XCTAssertThrowsError(try invalidControl.validate()) { error in
+            XCTAssertEqual(error as? MetadataAutoDraftSettingsError, .invalidRenderedMetadataText)
+        }
+
+        // Strict JSON decoding rejects invalid persisted values
+        let invalidKeywordPayload = #"{"mode":"fast","useFaceDetection":true,"outputMode":"renderedOnly","renderedKeywords":["\#(String(repeating: "a", count: 65))"]}"#
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(MetadataAutoDraftSettings.self, from: Data(invalidKeywordPayload.utf8))
+        ) { error in
+            XCTAssertEqual(error as? MetadataAutoDraftSettingsError, .invalidSettings)
+        }
+
+        // 4. ConfigurationTransfer preserves rendered keywords & description suffix
+        var job = SyncJob(
+            name: "Transfer Rendered Metadata",
+            left: Endpoint(kind: .local, localPath: "/tmp/src", bookmark: Data([1])),
+            right: Endpoint(kind: .local, localPath: "/tmp/dst", bookmark: Data([2])),
+            direction: .leftToRight
+        )
+        job.metadataAutoDraft = settings
+        let transfer = ConfigurationTransfer(scope: .jobs, jobs: [job], metadataPresets: [], photographers: [])
+        let transferDecoded = try ConfigurationTransferCodec.decode(
+            ConfigurationTransferCodec.encode(transfer, password: nil),
+            password: nil
+        )
+        let transferredAutoDraft = try XCTUnwrap(transferDecoded.jobs.first?.metadataAutoDraft)
+        XCTAssertEqual(transferredAutoDraft.renderedKeywords, ["Auto Edited", "Fast Desk", "Østlandet"])
+        XCTAssertEqual(transferredAutoDraft.renderedDescriptionSuffix, "(Auto edited)")
+    }
+
+    func testAppendingDescriptionSuffixSpacingAndEmptyHandling() {
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.appendingDescriptionSuffix("(Auto edited)", to: "Main description."),
+            "Main description. (Auto edited)"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.appendingDescriptionSuffix("  (Auto edited)  ", to: "Main description.   "),
+            "Main description. (Auto edited)"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.appendingDescriptionSuffix("(Auto edited)", to: nil),
+            "(Auto edited)"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.appendingDescriptionSuffix("(Auto edited)", to: ""),
+            "(Auto edited)"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.appendingDescriptionSuffix("(Auto edited)", to: "   \n  "),
+            "(Auto edited)"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.appendingDescriptionSuffix("   ", to: "Main description."),
+            "Main description."
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.appendingDescriptionSuffix("[Auto]", to: "Line 1\nLine 2"),
+            "Line 1\nLine 2 [Auto]"
+        )
+    }
+
+    func testRendererAppendsCustomKeywordsAndDescriptionSuffixOnlyToRenderedJPEG() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftRenderMeta-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Source JPEG with existing IPTC caption and keywords (and no XMP description/subject)
+        let withCaptionURL = root.appendingPathComponent("TA_001.JPG")
+        try writeUnderexposedSceneJPEG(to: withCaptionURL, width: 160, height: 120)
+        var sourceMeta = try ImageMetadata.read(from: withCaptionURL)
+        sourceMeta.iptc = try MetadataWriter.utf8IPTCForWriting(sourceMeta.iptc)
+        try sourceMeta.iptc.setValue("Athlete celebrates victory.", for: .captionAbstract)
+        try sourceMeta.iptc.setValues(["Sports", "Auto Edited"], for: .keywords)
+        _ = try sourceMeta.write(to: withCaptionURL)
+
+        // 2. Source JPEG with NO caption and NO keywords
+        let emptyMetaURL = root.appendingPathComponent("TA_002.JPG")
+        try writeUnderexposedSceneJPEG(to: emptyMetaURL, width: 160, height: 120)
+
+        let draft = ResolvedAutoDraftChanges(
+            settings: AutoDevelopCameraRawSettings(exposure2012: 0.90),
+            usesIncrementalWhiteBalance: true,
+            summary: "Auto draft"
+        )
+        let settings = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            renderedKeywords: ["auto edited", "Fast Desk", "Østlandet"],
+            renderedDescriptionSuffix: "(Auto edited)"
+        )
+
+        let renderedWithCaptionURL = root.appendingPathComponent("TA_001_rendered.jpg")
+        _ = try await AutoDevelopImageRenderer.shared.renderJPEG(
+            AutoDraftRenderRequest(
+                sourceImageURL: withCaptionURL,
+                metadataSourceURL: withCaptionURL,
+                sidecarURL: nil,
+                relativePath: "TA_001.JPG",
+                draft: draft,
+                settings: settings,
+                destinationURL: renderedWithCaptionURL
+            )
+        )
+
+        let rendered1 = try ImageMetadata.read(from: renderedWithCaptionURL)
+        XCTAssertEqual(rendered1.iptc.caption, "Athlete celebrates victory. (Auto edited)")
+        XCTAssertEqual(rendered1.xmp?.description, "Athlete celebrates victory. (Auto edited)")
+        // Deduplicates "auto edited" against existing "Auto Edited" while preserving order
+        XCTAssertEqual(rendered1.iptc.keywords, ["Sports", "Auto Edited", "Fast Desk", "Østlandet"])
+        XCTAssertEqual(rendered1.xmp?.subject, ["Sports", "Auto Edited", "Fast Desk", "Østlandet"])
+
+        // Source JPEG remains completely untouched
+        let untouchedSource = try ImageMetadata.read(from: withCaptionURL)
+        XCTAssertEqual(untouchedSource.iptc.caption, "Athlete celebrates victory.")
+        XCTAssertEqual(untouchedSource.iptc.keywords, ["Sports", "Auto Edited"])
+
+        // Empty-description source receives suffix without leading space and custom keywords
+        let renderedEmptyURL = root.appendingPathComponent("TA_002_rendered.jpg")
+        _ = try await AutoDevelopImageRenderer.shared.renderJPEG(
+            AutoDraftRenderRequest(
+                sourceImageURL: emptyMetaURL,
+                metadataSourceURL: emptyMetaURL,
+                sidecarURL: nil,
+                relativePath: "TA_002.JPG",
+                draft: draft,
+                settings: settings,
+                destinationURL: renderedEmptyURL
+            )
+        )
+
+        let rendered2 = try ImageMetadata.read(from: renderedEmptyURL)
+        XCTAssertEqual(rendered2.iptc.caption, "(Auto edited)")
+        XCTAssertEqual(rendered2.xmp?.description, "(Auto edited)")
+        XCTAssertEqual(rendered2.iptc.keywords, ["auto edited", "Fast Desk", "Østlandet"])
+        XCTAssertEqual(rendered2.xmp?.subject, ["auto edited", "Fast Desk", "Østlandet"])
+    }
+
+    func testSyncRenderedMetadataLeavesOriginalsUntouchedAndStaleReprocessUpdatesRenderedCopies() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftRenderMetaSync-\(UUID().uuidString)")
+        let sourceDir = root.appendingPathComponent("source")
+        let destDir = root.appendingPathComponent("dest")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try writeUnderexposedSceneJPEG(to: sourceDir.appendingPathComponent("TA_001.JPG"), width: 120, height: 80)
+
+        let taProfile = PhotographerProfile(name: "Truls", filenamePrefix: "TA", creator: "Truls Aagedal", copyrightNotice: "© Truls")
+        let sourceBookmark = try FolderBookmark.create(for: sourceDir)
+        let destBookmark = try FolderBookmark.create(for: destDir)
+        var job = SyncJob(
+            name: "Rendered Metadata Sync",
+            left: Endpoint(kind: .local, localPath: sourceBookmark.resolvedURL.path, bookmark: sourceBookmark.data),
+            right: Endpoint(kind: .local, localPath: destBookmark.resolvedURL.path, bookmark: destBookmark.data),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .photos)
+        )
+        var clipFields = ScheduledMetadataFields()
+        clipFields.description = "Press conference in Oslo."
+        clipFields.keywords = ["News", "Oslo"]
+        let clip = MetadataScheduleClip(
+            photographerID: taProfile.id,
+            name: "Briefing",
+            startsAt: Date().addingTimeInterval(-3_600),
+            endsAt: Date().addingTimeInterval(3_600),
+            fields: clipFields
+        )
+        job.metadataAutomation = MetadataAutomation(
+            isEnabled: true,
+            photographers: [taProfile],
+            clips: [clip]
+        )
+        job.metadataAutoDraft = MetadataAutoDraftSettings(
+            mode: .fast,
+            useFaceDetection: false,
+            outputMode: .xmpAndRendered,
+            renderedLocation: .autoEditedSubfolder,
+            renderedKeywords: ["Auto Edited", "Fast Desk"],
+            renderedDescriptionSuffix: "(Auto edited)"
+        )
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json"))
+        )
+        let first = try await engine.run(
+            job: job,
+            leftPassword: nil,
+            rightPassword: nil,
+            knownPhotographers: [taProfile]
+        )
+        XCTAssertEqual(first.transferred, 1)
+
+        // Synced original has scheduled metadata + XMP draft edits, WITHOUT rendered keywords or description suffix
+        let origURL = destDir.appendingPathComponent("TA_001.JPG")
+        let origMeta = try ImageMetadata.read(from: origURL)
+        XCTAssertEqual(origMeta.iptc.caption, "Press conference in Oslo.")
+        XCTAssertEqual(origMeta.xmp?.description, "Press conference in Oslo.")
+        XCTAssertEqual(origMeta.iptc.keywords, ["News", "Oslo"])
+        XCTAssertEqual(origMeta.xmp?.subject, ["News", "Oslo"])
+
+        // Rendered Auto Edited JPEG has scheduled metadata + custom keywords + description suffix with automatic space
+        let renderedURL = destDir
+            .appendingPathComponent(ManagedOutputFolder.autoEdited.directoryName)
+            .appendingPathComponent("TA_001.jpg")
+        let renderedMeta = try ImageMetadata.read(from: renderedURL)
+        XCTAssertEqual(renderedMeta.iptc.caption, "Press conference in Oslo. (Auto edited)")
+        XCTAssertEqual(renderedMeta.xmp?.description, "Press conference in Oslo. (Auto edited)")
+        XCTAssertEqual(renderedMeta.iptc.keywords, ["News", "Oslo", "Auto Edited", "Fast Desk"])
+        XCTAssertEqual(renderedMeta.xmp?.subject, ["News", "Oslo", "Auto Edited", "Fast Desk"])
+
+        // Stale reprocess with unchanged settings skips cleanly
+        let unchangedReprocess = try await engine.reprocessExistingLocalFiles(
+            job: job,
+            filter: .staleOrIncomplete,
+            latestOutcomes: first.metadataReport.latestOutcomes,
+            knownPhotographers: [taProfile]
+        )
+        XCTAssertEqual(unchangedReprocess.applied, 0)
+        XCTAssertEqual(unchangedReprocess.skipped, 1)
+
+        // Changing custom keywords & description suffix updates fingerprint and re-renders only the Auto Edited copy
+        job.metadataAutoDraft?.renderedKeywords = ["Quick Edit"]
+        job.metadataAutoDraft?.renderedDescriptionSuffix = "Edited automatically."
+        let updatedReprocess = try await engine.reprocessExistingLocalFiles(
+            job: job,
+            filter: .staleOrIncomplete,
+            latestOutcomes: first.metadataReport.latestOutcomes,
+            knownPhotographers: [taProfile]
+        )
+        XCTAssertEqual(updatedReprocess.applied, 1)
+        XCTAssertEqual(updatedReprocess.failed, 0)
+
+        let origAfterReprocess = try ImageMetadata.read(from: origURL)
+        XCTAssertEqual(origAfterReprocess.iptc.caption, "Press conference in Oslo.")
+        XCTAssertEqual(origAfterReprocess.iptc.keywords, ["News", "Oslo"])
+
+        let renderedAfterReprocess = try ImageMetadata.read(from: renderedURL)
+        XCTAssertEqual(renderedAfterReprocess.iptc.caption, "Press conference in Oslo. Edited automatically.")
+        XCTAssertEqual(renderedAfterReprocess.xmp?.description, "Press conference in Oslo. Edited automatically.")
+        XCTAssertEqual(renderedAfterReprocess.iptc.keywords, ["News", "Oslo", "Quick Edit"])
+        XCTAssertEqual(renderedAfterReprocess.xmp?.subject, ["News", "Oslo", "Quick Edit"])
+    }
+
+    func testRenderedFilenameSuffixValidationPersistenceAndDisambiguation() throws {
+        let settings = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            addStandardFilenameSuffix: true,
+            customFilenameSuffix: "_DESK"
+        )
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(MetadataAutoDraftSettings.self, from: encoded)
+        XCTAssertEqual(decoded, settings)
+        XCTAssertTrue(decoded.addStandardFilenameSuffix)
+        XCTAssertEqual(decoded.customFilenameSuffix, "_DESK")
+
+        // Default false/empty omits keys from JSON
+        let plain = MetadataAutoDraftSettings(outputMode: .renderedOnly)
+        let plainJSON = String(decoding: try JSONEncoder().encode(plain), as: UTF8.self)
+        XCTAssertFalse(plainJSON.contains("addStandardFilenameSuffix"))
+        XCTAssertFalse(plainJSON.contains("customFilenameSuffix"))
+
+        // Invalid custom suffix rejected
+        for bad in [" _DESK", "_DESK ", "a/b", "a:b", String(repeating: "x", count: 129)] {
+            let invalid = MetadataAutoDraftSettings(outputMode: .renderedOnly, customFilenameSuffix: bad)
+            XCTAssertThrowsError(try invalid.validate()) { error in
+                XCTAssertEqual(error as? MetadataAutoDraftSettingsError, .invalidRenderedFilenameSuffix)
+            }
+        }
+
+        // Rendered path placement: after RAW/JPEG disambiguator, before .jpg, no double-append
+        let batch = ["TA_001.JPG", "day1/IMG_100.ARW", "day1/IMG_100.JPG", "TA_002_aftp_edited.JPG"]
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.renderedRelativePath(for: "TA_001.JPG", allCandidatePaths: batch, settings: settings),
+            "TA_001_DESK_aftp_edited.jpg"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.renderedRelativePath(for: "day1/IMG_100.ARW", allCandidatePaths: batch, settings: settings),
+            "day1/IMG_100_ARW_DESK_aftp_edited.jpg"
+        )
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.renderedRelativePath(for: "day1/IMG_100.JPG", allCandidatePaths: batch, settings: settings),
+            "day1/IMG_100_JPG_DESK_aftp_edited.jpg"
+        )
+        let standardOnly = MetadataAutoDraftSettings(outputMode: .renderedOnly, addStandardFilenameSuffix: true)
+        XCTAssertEqual(
+            AutoDevelopImageRenderer.renderedRelativePath(for: "TA_002_aftp_edited.JPG", allCandidatePaths: batch, settings: standardOnly),
+            "TA_002_aftp_edited.jpg"
+        )
+    }
+
+    func testIgnoreAFTPEditedFilterAndSiblingIndex() throws {
+        var filter = FileFilter(preset: .photos)
+        XCTAssertFalse(filter.ignoresAFTPEditedFiles)
+        XCTAssertFalse(filter.skipsOriginalsWithAFTPEditedSibling)
+        XCTAssertTrue(filter.includesFilename(path: "TA_001_aftp_edited.jpg"))
+
+        filter.ignoresAFTPEditedFiles = true
+        filter.skipsOriginalsWithAFTPEditedSibling = true
+        let roundTripped = try JSONDecoder().decode(FileFilter.self, from: JSONEncoder().encode(filter))
+        XCTAssertTrue(roundTripped.ignoresAFTPEditedFiles)
+        XCTAssertTrue(roundTripped.skipsOriginalsWithAFTPEditedSibling)
+
+        XCTAssertFalse(roundTripped.includesFilename(path: "TA_001_aftp_edited.jpg"))
+        XCTAssertFalse(roundTripped.includesFilename(path: "sub/TA_001_AFTP_EDITED.JPG"))
+        XCTAssertFalse(roundTripped.includesFilename(path: "TA_001_aftp_edited_aftpsync.jpg"))
+        XCTAssertTrue(roundTripped.includesFilename(path: "TA_001.JPG"))
+
+        // Sibling index matches same-directory regular, disambiguated, and stacked _aftpsync siblings,
+        // while leaving other directories, non-edited originals, and videos untouched.
+        let index = AFTPEditedSiblingIndex(sourcePaths: [
+            "TA_001.JPG",
+            "TA_001_aftp_edited.jpg",
+            "TA_001.MOV",
+            "TA_002.JPG",
+            "day1/IMG_100.ARW",
+            "day1/IMG_100.JPG",
+            "day1/IMG_100_ARW_aftp_edited.jpg",
+            "day1/IMG_200.NEF",
+            "day1/IMG_200_aftp_edited_aftpsync.jpg",
+            "day2/TA_001.JPG",
+        ])
+        XCTAssertTrue(index.hasEditedSibling(for: "TA_001.JPG"))
+        XCTAssertFalse(index.hasEditedSibling(for: "TA_001_aftp_edited.jpg"))
+        XCTAssertFalse(index.hasEditedSibling(for: "TA_001.MOV"), "Videos sharing a stem must not be skipped")
+        XCTAssertFalse(index.hasEditedSibling(for: "TA_002.JPG"))
+        XCTAssertTrue(index.hasEditedSibling(for: "day1/IMG_100.ARW"))
+        XCTAssertFalse(index.hasEditedSibling(for: "day1/IMG_100.JPG"))
+        XCTAssertTrue(index.hasEditedSibling(for: "day1/IMG_200.NEF"))
+        XCTAssertFalse(index.hasEditedSibling(for: "day2/TA_001.JPG"), "Sibling in another folder must not match")
+    }
+
+    func testSyncAppliesEditedSuffixSetsRenderModTimeAndHonorsSiblingSkip() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftLoopWorkflow-\(UUID().uuidString)")
+        let sourceDir = root.appendingPathComponent("source")
+        let destDir = root.appendingPathComponent("dest")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // TA_001.JPG: old source mtime + EXIF capture date, no edited sibling yet -> should download & render.
+        // TA_002.JPG: already has TA_002_aftp_edited.jpg in sourceDir -> both should be skipped.
+        let ta1 = sourceDir.appendingPathComponent("TA_001.JPG")
+        let ta2 = sourceDir.appendingPathComponent("TA_002.JPG")
+        let ta2Edited = sourceDir.appendingPathComponent("TA_002_aftp_edited.jpg")
+        for url in [ta1, ta2, ta2Edited] {
+            try writeUnderexposedSceneJPEG(to: url, width: 120, height: 80)
+        }
+        // Stamp EXIF DateTimeOriginal on TA_001.JPG and an old filesystem mtime (5 hours ago)
+        var meta1 = try ImageMetadata.read(from: ta1)
+        var exif1 = meta1.exif ?? ExifData(byteOrder: .bigEndian)
+        let captureDateString = "2026:05:10 14:30:00\0"
+        let dtOriginalEntry = IFDEntry(tag: 0x9003, type: .ascii, count: UInt32(captureDateString.utf8.count), valueData: Data(captureDateString.utf8))
+        var exifEntries = (exif1.exifIFD?.entries ?? []).filter { $0.tag != 0x9003 }
+        exifEntries.append(dtOriginalEntry)
+        exif1.exifIFD = IFD(entries: exifEntries, nextIFDOffset: exif1.exifIFD?.nextIFDOffset ?? 0)
+        meta1.exif = exif1
+        _ = try meta1.write(to: ta1)
+
+        let renderClock = Date(timeIntervalSince1970: 1_800_000_000)
+        let fiveHoursEarlier = renderClock.addingTimeInterval(-5 * 3_600)
+        try FileManager.default.setAttributes([.modificationDate: fiveHoursEarlier], ofItemAtPath: ta1.path)
+
+        let sourceBookmark = try FolderBookmark.create(for: sourceDir)
+        let destBookmark = try FolderBookmark.create(for: destDir)
+        var job = SyncJob(
+            name: "FTP Relay",
+            left: Endpoint(kind: .local, localPath: sourceBookmark.resolvedURL.path, bookmark: sourceBookmark.data),
+            right: Endpoint(kind: .local, localPath: destBookmark.resolvedURL.path, bookmark: destBookmark.data),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .photos)
+        )
+        job.filter.ignoresAFTPEditedFiles = true
+        job.filter.skipsOriginalsWithAFTPEditedSibling = true
+        job.metadataAutoDraft = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            renderedLocation: .autoEditedSubfolder,
+            addStandardFilenameSuffix: true
+        )
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json")),
+            now: { renderClock }
+        )
+        let result = try await engine.run(job: job, leftPassword: nil, rightPassword: nil)
+        XCTAssertEqual(result.transferred, 1)
+        XCTAssertEqual(result.renderedAutoEdited, 1)
+
+        // TA_002.JPG and TA_002_aftp_edited.jpg were both skipped
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destDir.appendingPathComponent("TA_002.JPG").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destDir.appendingPathComponent("TA_002_aftp_edited.jpg").path))
+
+        // TA_001 rendered copy has _aftp_edited suffix, render-time mtime, and preserved EXIF DateTimeOriginal
+        let renderedURL = destDir
+            .appendingPathComponent(ManagedOutputFolder.autoEdited.directoryName)
+            .appendingPathComponent("TA_001_aftp_edited.jpg")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renderedURL.path))
+
+        let renderedMtime = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: renderedURL.path)[.modificationDate] as? Date
+        )
+        XCTAssertEqual(renderedMtime.timeIntervalSince1970, renderClock.timeIntervalSince1970, accuracy: 2.0)
+
+        let renderedMeta = try ImageMetadata.read(from: renderedURL)
+        XCTAssertEqual(renderedMeta.exif?.dateTimeOriginal, "2026:05:10 14:30:00")
+    }
+
+    func testAutoEditedCleanupFollowsJobCleanupAndLongestSharedFolderRule() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AutoDraftCleanup-\(UUID().uuidString)")
+        let sourceDir = root.appendingPathComponent("source")
+        let destDir = root.appendingPathComponent("dest")
+        let sharedEditedDir = root.appendingPathComponent("shared-edited")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sharedEditedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let nowTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let old20h = sharedEditedDir.appendingPathComponent("OLD_20H_aftp_edited.jpg")
+        let old80h = sharedEditedDir.appendingPathComponent("OLD_80H_aftp_edited.jpg")
+        let fresh2h = sharedEditedDir.appendingPathComponent("FRESH_2H_aftp_edited.jpg")
+        for url in [old20h, old80h, fresh2h] {
+            try writeSolidJPEG(to: url, r: 90, g: 90, b: 90)
+        }
+        try FileManager.default.setAttributes([.modificationDate: nowTime.addingTimeInterval(-20 * 3_600)], ofItemAtPath: old20h.path)
+        try FileManager.default.setAttributes([.modificationDate: nowTime.addingTimeInterval(-80 * 3_600)], ofItemAtPath: old80h.path)
+        try FileManager.default.setAttributes([.modificationDate: nowTime.addingTimeInterval(-2 * 3_600)], ofItemAtPath: fresh2h.path)
+
+        let sourceBookmark = try FolderBookmark.create(for: sourceDir)
+        let destBookmark = try FolderBookmark.create(for: destDir)
+        let sharedBookmark = try FolderBookmark.create(for: sharedEditedDir)
+        let sharedEndpoint = Endpoint(kind: .local, localPath: sharedBookmark.resolvedURL.path, bookmark: sharedBookmark.data)
+
+        var jobA = SyncJob(
+            name: "Job A (10h)",
+            left: Endpoint(kind: .local, localPath: sourceBookmark.resolvedURL.path, bookmark: sourceBookmark.data),
+            right: Endpoint(kind: .local, localPath: destBookmark.resolvedURL.path, bookmark: destBookmark.data),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .photos, recentHours: 2)
+        )
+        jobA.filter.ignoresAFTPEditedFiles = true
+        jobA.targetCleanup = TargetCleanup(olderThanHours: 10)
+        jobA.metadataAutoDraft = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            renderedLocation: .customFolder,
+            renderedFolder: sharedEndpoint,
+            addStandardFilenameSuffix: true
+        )
+
+        var jobB = SyncJob(
+            name: "Job B (72h)",
+            left: Endpoint(kind: .local, localPath: sourceBookmark.resolvedURL.path, bookmark: sourceBookmark.data),
+            right: Endpoint(kind: .local, localPath: destBookmark.resolvedURL.path, bookmark: destBookmark.data),
+            direction: .leftToRight,
+            filter: FileFilter(preset: .photos, recentHours: 2)
+        )
+        jobB.targetCleanup = TargetCleanup(olderThanHours: 72)
+        jobB.metadataAutoDraft = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            renderedLocation: .customFolder,
+            renderedFolder: sharedEndpoint
+        )
+
+        var jobCNoDelete = jobB
+        jobCNoDelete.id = UUID()
+        jobCNoDelete.name = "Job C (Never delete)"
+        jobCNoDelete.targetCleanup = nil
+
+        // Pure rule checks
+        XCTAssertEqual(jobA.effectiveAutoEditedCleanupHours(considering: [jobA]), 10)
+        XCTAssertEqual(jobA.effectiveAutoEditedCleanupHours(considering: [jobA, jobB]), 72)
+        XCTAssertNil(jobA.effectiveAutoEditedCleanupHours(considering: [jobA, jobB, jobCNoDelete]))
+
+        let engine = SyncEngine(
+            sourceSignatureRepository: SourceSignatureRepository(fileURL: root.appendingPathComponent("signatures.sqlite")),
+            downloadManifestRepository: DownloadManifestRepository(fileURL: root.appendingPathComponent("manifest.json")),
+            now: { nowTime }
+        )
+
+        // 1. With Job C (no deletion) sharing the folder, NOTHING is deleted
+        let pausedResult = try await engine.run(job: jobA, leftPassword: nil, rightPassword: nil, allJobs: [jobA, jobB, jobCNoDelete])
+        XCTAssertEqual(pausedResult.deleted, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old80h.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old20h.path))
+
+        // 2. With Job A (10h) + Job B (72h), 72h applies: 80h file deleted, 20h and 2h files preserved!
+        let sharedResult = try await engine.run(job: jobA, leftPassword: nil, rightPassword: nil, allJobs: [jobA, jobB])
+        XCTAssertEqual(sharedResult.deleted, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old80h.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old20h.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh2h.path))
+
+        // 3. With only Job A (10h), the 20h _aftp_edited file is deleted (even though Job A ignores _aftp_edited on download!)
+        let soloResult = try await engine.run(job: jobA, leftPassword: nil, rightPassword: nil, allJobs: [jobA])
+        XCTAssertEqual(soloResult.deleted, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old20h.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh2h.path))
+    }
+
+    func testChainedJobCycleDetectionAndLoopPreventionGuardrails() throws {
+        let remoteEndpoint = Endpoint(kind: .ftps, host: "ftp.example.org", port: 990, username: "desk", remotePath: "/incoming")
+        let localDest = Endpoint(kind: .local, localPath: "/tmp/relay-dest", bookmark: Data([1]))
+        let autoEditedSource = Endpoint(kind: .local, localPath: "/tmp/relay-dest/Auto Edited", bookmark: Data([2]))
+
+        var downloadJob = SyncJob(
+            name: "Download & Edit",
+            left: remoteEndpoint,
+            right: localDest,
+            direction: .leftToRight
+        )
+        downloadJob.metadataAutoDraft = MetadataAutoDraftSettings(
+            outputMode: .renderedOnly,
+            renderedLocation: .autoEditedSubfolder
+        )
+
+        let uploadJob = SyncJob(
+            name: "Upload Edited",
+            left: autoEditedSource,
+            right: remoteEndpoint,
+            direction: .leftToRight
+        )
+
+        // Chaining & cycle detection
+        downloadJob.triggeredJobID = uploadJob.id
+        XCTAssertFalse(downloadJob.wouldCreateTriggerCycle(triggering: uploadJob.id, in: [downloadJob, uploadJob]))
+        XCTAssertTrue(uploadJob.wouldCreateTriggerCycle(triggering: downloadJob.id, in: [downloadJob, uploadJob]))
+        XCTAssertTrue(downloadJob.wouldCreateTriggerCycle(triggering: downloadJob.id, in: [downloadJob, uploadJob]))
+
+        let roundTripped = try JSONDecoder().decode(SyncJob.self, from: JSONEncoder().encode(downloadJob))
+        XCTAssertEqual(roundTripped.triggeredJobID, uploadJob.id)
+
+        // Loop prevention detects unprotected download <-> upload pair and offers quick fix
+        let unprotectedWarnings = downloadJob.loopPreventionWarnings(against: [downloadJob, uploadJob])
+        XCTAssertEqual(unprotectedWarnings.count, 1)
+        XCTAssertEqual(unprotectedWarnings.first?.quickFix, .enableEditedSuffixAndIgnore)
+
+        // Upload side also warns when unprotected
+        XCTAssertEqual(uploadJob.loopPreventionWarnings(against: [downloadJob, uploadJob]).count, 1)
+
+        // Enabling _aftp_edited suffix alone still warns until Ignore _aftp_edited is on
+        downloadJob.metadataAutoDraft?.addStandardFilenameSuffix = true
+        XCTAssertEqual(downloadJob.loopPreventionWarnings(against: [downloadJob, uploadJob]).count, 1)
+
+        // Enabling Ignore _aftp_edited clears warnings on BOTH jobs
+        downloadJob.filter.ignoresAFTPEditedFiles = true
+        XCTAssertTrue(downloadJob.loopPreventionWarnings(against: [downloadJob, uploadJob]).isEmpty)
+        XCTAssertTrue(uploadJob.loopPreventionWarnings(against: [downloadJob, uploadJob]).isEmpty)
+
+        // Standalone single-job check: _aftp_edited suffix on without Ignore _aftp_edited warns with quick fix
+        downloadJob.filter.ignoresAFTPEditedFiles = false
+        let soloWarnings = downloadJob.loopPreventionWarnings(against: [downloadJob])
+        XCTAssertEqual(soloWarnings.count, 1)
+        XCTAssertEqual(soloWarnings.first?.quickFix, .enableIgnoreAFTPEditedFiles)
+    }
+
     // MARK: - Helpers
 
     private func writeSolidJPEG(to url: URL, r: UInt8, g: UInt8, b: UInt8) throws {

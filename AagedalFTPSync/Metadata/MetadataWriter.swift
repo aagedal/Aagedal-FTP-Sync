@@ -953,7 +953,7 @@ enum MetadataWriter {
         }
     }
 
-    private static func appendingUnique(_ additions: [String], to existing: [String]) -> [String] {
+    static func appendingUnique(_ additions: [String], to existing: [String]) -> [String] {
         var result = existing
         var seen = Set(existing.compactMap(normalizationKey))
         for addition in additions {

@@ -270,6 +270,11 @@ final class AppStore: ObservableObject {
             alertMessage = message
             return false
         }
+        if let targetID = resolvedJob.triggeredJobID,
+           resolvedJob.wouldCreateTriggerCycle(triggering: targetID, in: jobs) {
+            alertMessage = "Chained sync jobs cannot form a trigger cycle."
+            return false
+        }
         if let message = metadataFaceRecognitionSchedulingBlocker(for: resolvedJob) {
             alertMessage = message
             return false
@@ -828,7 +833,14 @@ final class AppStore: ObservableObject {
             return
         }
         guard let job = jobs.first(where: { $0.id == jobID }) else { return }
-        let updatedJobs = jobs.filter { $0.id != jobID }
+        let updatedJobs = jobs
+            .filter { $0.id != jobID }
+            .map { existing -> SyncJob in
+                guard existing.triggeredJobID == jobID else { return existing }
+                var copy = existing
+                copy.triggeredJobID = nil
+                return copy
+            }
         guard persistAndPublishJobs(updatedJobs, errorPrefix: "The job could not be deleted") else { return }
 
         scheduler.cancel(jobID)
@@ -1337,6 +1349,7 @@ final class AppStore: ObservableObject {
 
         phases[jobID] = .syncing
         let attempt: SyncAttempt
+        var shouldTriggerChainedJob = false
         do {
             let leftPassword = try persistenceCoordinator.password(for: job.left)
             let rightPassword = try persistenceCoordinator.password(for: job.right)
@@ -1344,7 +1357,8 @@ final class AppStore: ObservableObject {
                 job: job,
                 leftPassword: leftPassword,
                 rightPassword: rightPassword,
-                knownPhotographers: photographerLibrary
+                knownPhotographers: photographerLibrary,
+                allJobs: jobs
             )
             let completedAt = Date()
             transferTotals.record(jobID: jobID, fileCount: result.transferred)
@@ -1360,6 +1374,7 @@ final class AppStore: ObservableObject {
                 pendingSourceFiles: result.pendingSourceFiles
             )
             failureNotificationCoordinator.recordSuccess(jobID: jobID)
+            shouldTriggerChainedJob = result.transferred > 0 || result.renderedAutoEdited > 0
             attempt = .succeeded
         } catch is CancellationError {
             phases[jobID] = .stopped
@@ -1380,6 +1395,7 @@ final class AppStore: ObservableObject {
             if failure.requiresRecovery {
                 attempt = .recoveryRequired(message)
             } else {
+                shouldTriggerChainedJob = partialResult.transferred > 0 || partialResult.renderedAutoEdited > 0
                 attempt = failure.completedWithSourceFailures ? .sourceFilesFailed(message) : .failed(message)
             }
         } catch {
@@ -1390,7 +1406,26 @@ final class AppStore: ObservableObject {
         }
         scheduler.endRunning(jobID)
         await syncConcurrencyController.release(leaseID)
+        if shouldTriggerChainedJob {
+            triggerChainedJobIfNeeded(from: jobID)
+        }
         return attempt
+    }
+
+    private func triggerChainedJobIfNeeded(from sourceJobID: UUID) {
+        guard !isSuspendedForExternalWriter,
+              let sourceJob = jobs.first(where: { $0.id == sourceJobID }),
+              let targetID = sourceJob.triggeredJobID,
+              targetID != sourceJobID,
+              !sourceJob.wouldCreateTriggerCycle(triggering: targetID, in: jobs),
+              let targetJob = jobs.first(where: { $0.id == targetID }),
+              !isJobResetting(targetID),
+              metadataReprocessTasks[targetID] == nil,
+              targetJob.validationMessage == nil,
+              metadataFaceRecognitionRuntimeBlocker(for: targetJob) == nil else {
+            return
+        }
+        scheduler.triggerRun(targetJob)
     }
 
     private func performMetadataReprocess(
@@ -1450,6 +1485,7 @@ final class AppStore: ObservableObject {
         }
 
         metadataReprocessPhases[jobID] = .running
+        var shouldTriggerChainedJob = false
 
         do {
             let needsSource = job.metadataAutomation?.isEnabled == true
@@ -1467,7 +1503,12 @@ final class AppStore: ObservableObject {
                 knownPhotographers: photographerLibrary
             )
             recordMetadataAudit(result.metadataReport, jobID: jobID)
-            metadataReprocessPhases[jobID] = Task.isCancelled ? .cancelled : .succeeded(Date(), result)
+            if !Task.isCancelled {
+                metadataReprocessPhases[jobID] = .succeeded(Date(), result)
+                shouldTriggerChainedJob = result.applied > 0 && job.metadataAutoDraft?.rendersEditedCopies == true
+            } else {
+                metadataReprocessPhases[jobID] = .cancelled
+            }
         } catch let cancellation as MetadataReprocessCancellation {
             recordMetadataAudit(cancellation.metadataReport, jobID: jobID)
             metadataReprocessPhases[jobID] = .cancelled
@@ -1485,6 +1526,9 @@ final class AppStore: ObservableObject {
         }
         scheduler.endRunning(jobID)
         await syncConcurrencyController.release(leaseID)
+        if shouldTriggerChainedJob {
+            triggerChainedJobIfNeeded(from: jobID)
+        }
     }
 
     private func performMetadataReprocessPreflight(

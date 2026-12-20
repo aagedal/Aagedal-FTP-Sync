@@ -129,6 +129,7 @@ actor AutoDevelopImageRenderer {
                 sidecarURL: request.sidecarURL,
                 relativePath: request.relativePath,
                 bakedDraft: request.draft,
+                settings: request.settings,
                 to: request.destinationURL
             )
 
@@ -144,10 +145,13 @@ actor AutoDevelopImageRenderer {
     /// Unique stems map directly to `<stem>.jpg`; colliding photo stems (such as a RAW+JPEG pair
     /// `IMG_001.ARW` and `IMG_001.JPG`) are disambiguated with their uppercase source extension
     /// (`IMG_001_ARW.jpg` and `IMG_001_JPG.jpg`) so neither overwrites the other.
+    /// Optional rendered filename suffixes (custom suffix and/or standard `_aftp_edited`) are appended
+    /// before `.jpg` so suffix-exclusion filters match both regular and disambiguated filenames.
     /// Non-photo companions (such as `.xmp` sidecars or `.wav` voice memos) are ignored.
     static func renderedRelativePath(
         for relativePath: String,
-        allCandidatePaths: [String]
+        allCandidatePaths: [String],
+        settings: MetadataAutoDraftSettings? = nil
     ) -> String {
         let photoExtensions = FilterPreset.photos.extensions
         let baseKey = normalizedStemPath(for: relativePath)
@@ -167,12 +171,22 @@ actor AutoDevelopImageRenderer {
         if !ext.isEmpty {
             matchingExtensions.insert(ext.lowercased())
         }
-        let renderedName: String
+        var outputStem: String
         if matchingExtensions.count > 1, !ext.isEmpty {
-            renderedName = "\(stem)_\(ext).jpg"
+            outputStem = "\(stem)_\(ext)"
         } else {
-            renderedName = "\(stem).jpg"
+            outputStem = stem
         }
+        if let settings {
+            if !settings.customFilenameSuffix.isEmpty {
+                outputStem += settings.customFilenameSuffix
+            }
+            if settings.addStandardFilenameSuffix,
+               !outputStem.lowercased().hasSuffix(MetadataAutoDraftSettings.standardEditedSuffix) {
+                outputStem += MetadataAutoDraftSettings.standardEditedSuffix
+            }
+        }
+        let renderedName = "\(outputStem).jpg"
         return directory.isEmpty ? renderedName : "\(directory)/\(renderedName)"
     }
 
@@ -577,6 +591,21 @@ actor AutoDevelopImageRenderer {
         }
     }
 
+    /// Joins an optional rendered-output description suffix onto an existing description,
+    /// always separating non-empty text with a single automatic space and omitting any
+    /// leading space when the existing description is empty.
+    static func appendingDescriptionSuffix(_ suffix: String, to existing: String?) -> String {
+        let cleanSuffix = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSuffix.isEmpty else {
+            return existing ?? ""
+        }
+        let trimmedExisting = existing?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedExisting.isEmpty else {
+            return cleanSuffix
+        }
+        return "\(trimmedExisting) \(cleanSuffix)"
+    }
+
     // MARK: - Rendered Metadata Copy (Matching Photo Agent's SwiftExifWriteEngine)
 
     private func copyMetadataToRenderedJPEG(
@@ -584,6 +613,7 @@ actor AutoDevelopImageRenderer {
         sidecarURL: URL?,
         relativePath: String,
         bakedDraft: ResolvedAutoDraftChanges,
+        settings: MetadataAutoDraftSettings,
         to destinationURL: URL
     ) throws {
         var destMetadata = try ImageMetadata.read(from: destinationURL)
@@ -650,6 +680,9 @@ actor AutoDevelopImageRenderer {
 
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3"
         xmp.setValue(.simple("Aagedal FTP Sync \(version)"), namespace: XMPNamespace.xmp, property: "CreatorTool")
+
+        destMetadata.iptc = try MetadataWriter.utf8IPTCForWriting(destMetadata.iptc)
+        try applyRenderedMetadataAdditions(settings, metadata: &destMetadata, xmp: &xmp)
         destMetadata.xmp = xmp
 
         // Drop source thumbnail, TIFF raster-structure tags (from TIFF-based RAWs),
@@ -685,8 +718,48 @@ actor AutoDevelopImageRenderer {
             destMetadata.xmp?.setValue(.simple("1"), namespace: XMPNamespace.exif, property: "Orientation")
         }
 
-        destMetadata.iptc = try MetadataWriter.utf8IPTCForWriting(destMetadata.iptc)
         _ = try destMetadata.write(to: destinationURL)
+    }
+
+    private func applyRenderedMetadataAdditions(
+        _ settings: MetadataAutoDraftSettings,
+        metadata: inout ImageMetadata,
+        xmp: inout XMPData
+    ) throws {
+        let extraKeywords = settings.normalizedRenderedKeywords
+        if !extraKeywords.isEmpty {
+            let baseXMPKeywords = xmp.subject.isEmpty ? metadata.iptc.keywords : xmp.subject
+            let mergedXMPKeywords = MetadataWriter.appendingUnique(extraKeywords, to: baseXMPKeywords)
+            xmp.subject = mergedXMPKeywords
+
+            let maxIPTCKeywordBytes = IPTCTag.keywords.maxLength
+                ?? MetadataAutoDraftSettings.maximumRenderedKeywordUTF8Bytes
+            let baseIPTCKeywords = metadata.iptc.keywords.isEmpty
+                ? xmp.subject.filter { $0.utf8.count <= maxIPTCKeywordBytes }
+                : metadata.iptc.keywords
+            let mergedIPTCKeywords = MetadataWriter.appendingUnique(extraKeywords, to: baseIPTCKeywords)
+                .filter { $0.utf8.count <= maxIPTCKeywordBytes }
+            if mergedIPTCKeywords != metadata.iptc.keywords {
+                try metadata.iptc.setValues(mergedIPTCKeywords, for: .keywords)
+            }
+        }
+
+        let descriptionSuffix = settings.normalizedRenderedDescriptionSuffix
+        if !descriptionSuffix.isEmpty {
+            let existingIPTC = metadata.iptc.caption?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let existingXMP = xmp.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseIPTC = (existingIPTC?.isEmpty == false) ? existingIPTC : existingXMP
+            let baseXMP = (existingXMP?.isEmpty == false) ? existingXMP : existingIPTC
+
+            xmp.description = Self.appendingDescriptionSuffix(descriptionSuffix, to: baseXMP)
+
+            let updatedIPTC = Self.appendingDescriptionSuffix(descriptionSuffix, to: baseIPTC)
+            let maxCaptionBytes = IPTCTag.captionAbstract.maxLength
+                ?? MetadataAutoDraftSettings.maximumRenderedDescriptionSuffixUTF8Bytes
+            if updatedIPTC.utf8.count <= maxCaptionBytes {
+                try metadata.iptc.setValue(updatedIPTC, for: .captionAbstract)
+            }
+        }
     }
 
     private func mirrorSidecarXMPIntoIPTC(_ xmp: XMPData, metadata: inout ImageMetadata) throws {
